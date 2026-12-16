@@ -571,6 +571,190 @@ class KeyboardSyncUiTests(unittest.TestCase):
         self.assertEqual(widget._last_keyboard_brightness_request_time, float("-inf"))
 
 
+class _SchedulingRoot:
+    def __init__(self):
+        self.scheduled = []
+        self.cancelled = []
+
+    def after(self, delay, callback):
+        self.scheduled.append((delay, callback))
+        return f"job-{len(self.scheduled)}"
+
+    def after_cancel(self, job):
+        self.cancelled.append(job)
+
+
+def _make_keyboard_widget(state=None, recovery="auto", message="probe slow"):
+    widget = HeartRateWidget.__new__(HeartRateWidget)
+    widget.root = _SchedulingRoot()
+    widget.keyboard_sync_var = _Variable(False)
+    widget.keyboard_sync_checkbox = _Placeable()
+    widget._updating_keyboard_sync_var = False
+    widget._keyboard_sync_opt_in = True
+    widget._keyboard_sync_desired = False
+    widget._keyboard_sync_user_wants_on = True
+    widget._keyboard_sync_user_confirmed = True
+    widget._keyboard_sync_auto_start_pending = False
+    widget._keyboard_sync_auto_start_not_before = None
+    widget._keyboard_sync_retry_job = None
+    widget._keyboard_sync_retry_attempt = 0
+    widget._keyboard_sync_enabled_at = None
+    widget._keyboard_sync_generation = 1
+    widget._keyboard_sync_future = None
+    widget._last_requested_keyboard_color = None
+    widget._keyboard_sync_base_tip = "base tip"
+    widget._keyboard_sync_tooltip = SimpleNamespace(text="base tip")
+    widget.keyboard_sync = SimpleNamespace(
+        enabled=False,
+        state=state or hr_widget_module.KeyboardSyncState.QUARANTINED,
+        fault=SimpleNamespace(code="OEM_HEALTH_LOST", message=message, recovery=recovery),
+        last_warning=None,
+    )
+    return widget
+
+
+class KeyboardSyncRecoveryUiTests(unittest.TestCase):
+    def test_auto_start_waits_for_startup_to_settle(self):
+        widget = _make_keyboard_widget(state=hr_widget_module.KeyboardSyncState.OEM_ONLY)
+        widget._keyboard_sync_auto_start_pending = True
+        started = []
+        widget._begin_keyboard_sync_enable = lambda generation: started.append(generation)
+        was_ready = hr_widget_module._background_ready.is_set()
+        try:
+            hr_widget_module._background_ready.set()
+            with patch.object(hr_widget_module.time, "monotonic", return_value=100.0):
+                widget._refresh_keyboard_sync_availability()
+            self.assertEqual(started, [])
+            self.assertIn("starting soon", widget.keyboard_sync_checkbox.options["text"])
+
+            with patch.object(hr_widget_module.time, "monotonic", return_value=110.0):
+                widget._refresh_keyboard_sync_availability()
+            self.assertEqual(started, [])
+
+            settle = 100.0 + hr_widget_module.KEYBOARD_SYNC_AUTO_START_DELAY_SECONDS
+            with patch.object(hr_widget_module.time, "monotonic", return_value=settle):
+                widget._refresh_keyboard_sync_availability()
+        finally:
+            if not was_ready:
+                hr_widget_module._background_ready.clear()
+        self.assertEqual(len(started), 1)
+        self.assertFalse(widget._keyboard_sync_auto_start_pending)
+        self.assertTrue(widget.keyboard_sync_var.get())
+
+    def test_auto_fault_retries_with_backoff_then_offers_manual_retry(self):
+        widget = _make_keyboard_widget(recovery="auto")
+        expected = [30_000, 120_000, 600_000]
+        for delay in expected:
+            widget._keyboard_sync_retry_job = None
+            widget._handle_keyboard_sync_fault()
+            self.assertEqual(widget.root.scheduled[-1][0], delay)
+            self.assertIn("retrying in", widget.keyboard_sync_checkbox.options["text"])
+            self.assertEqual(widget.keyboard_sync_checkbox.options["state"], "normal")
+            self.assertTrue(widget.keyboard_sync_var.get())
+            self.assertIn("probe slow", widget._keyboard_sync_tooltip.text)
+
+        widget._keyboard_sync_retry_job = None
+        widget._handle_keyboard_sync_fault()
+        self.assertEqual(len(widget.root.scheduled), 3)
+        self.assertIn("click to retry", widget.keyboard_sync_checkbox.options["text"])
+        self.assertEqual(widget.keyboard_sync_checkbox.options["state"], "normal")
+        self.assertFalse(widget.keyboard_sync_var.get())
+
+    def test_first_retry_label_shows_thirty_seconds(self):
+        widget = _make_keyboard_widget(recovery="auto")
+        widget._handle_keyboard_sync_fault()
+        self.assertIn("retrying in 30 s", widget.keyboard_sync_checkbox.options["text"])
+
+    def test_backoff_resets_after_a_long_healthy_session(self):
+        widget = _make_keyboard_widget(recovery="auto")
+        widget._keyboard_sync_retry_attempt = 3
+        widget._keyboard_sync_enabled_at = 0.0
+        healthy = hr_widget_module.KEYBOARD_SYNC_HEALTHY_RESET_SECONDS
+        with patch.object(hr_widget_module.time, "monotonic", return_value=healthy + 1):
+            widget._handle_keyboard_sync_fault()
+        self.assertEqual(widget.root.scheduled[-1][0], 30_000)
+
+    def test_auto_fault_is_not_retried_when_user_turned_sync_off(self):
+        widget = _make_keyboard_widget(recovery="auto")
+        widget._keyboard_sync_user_wants_on = False
+        widget._handle_keyboard_sync_fault()
+        self.assertEqual(widget.root.scheduled, [])
+        self.assertIn("click to retry", widget.keyboard_sync_checkbox.options["text"])
+
+    def test_manual_fault_stays_clickable_with_reason_in_tooltip(self):
+        widget = _make_keyboard_widget(recovery="manual", message="OEM lighting changed")
+        widget._handle_keyboard_sync_fault()
+        self.assertEqual(widget.root.scheduled, [])
+        self.assertIn("click to retry", widget.keyboard_sync_checkbox.options["text"])
+        self.assertEqual(widget.keyboard_sync_checkbox.options["state"], "normal")
+        self.assertIn("OEM lighting changed", widget._keyboard_sync_tooltip.text)
+
+    def test_unrecoverable_fault_requires_restart(self):
+        widget = _make_keyboard_widget(recovery="none", message="apply outcome unknown")
+        widget._handle_keyboard_sync_fault()
+        self.assertEqual(widget.root.scheduled, [])
+        self.assertIn("restart widget", widget.keyboard_sync_checkbox.options["text"])
+        self.assertEqual(widget.keyboard_sync_checkbox.options["state"], "disabled")
+        self.assertIn("apply outcome unknown", widget._keyboard_sync_tooltip.text)
+
+    def test_click_to_retry_skips_repeat_confirmation_and_recovers(self):
+        widget = _make_keyboard_widget(recovery="manual")
+        widget._keyboard_sync_retry_attempt = 2
+        submitted = []
+        widget._submit_keyboard_sync = (
+            lambda factory, on_done=None: submitted.append(factory) or object()
+        )
+        widget.keyboard_sync_var.set(True)
+        with patch.object(hr_widget_module.messagebox, "askyesno") as ask:
+            widget._on_keyboard_sync_toggle()
+        ask.assert_not_called()
+        self.assertEqual(submitted, [widget._recover_and_enable_keyboard_sync])
+        self.assertEqual(widget._keyboard_sync_retry_attempt, 0)
+        self.assertTrue(widget._keyboard_sync_desired)
+
+    def test_turning_off_during_retry_cancels_it_and_clears_the_fault(self):
+        widget = _make_keyboard_widget(recovery="auto")
+        widget._handle_keyboard_sync_fault()
+        job = widget._keyboard_sync_retry_job
+        submitted = []
+        widget._submit_keyboard_sync = (
+            lambda factory, on_done=None: submitted.append(factory) or object()
+        )
+        widget.keyboard_sync_var.set(False)
+        widget._on_keyboard_sync_toggle()
+        self.assertEqual(widget.root.cancelled, [job])
+        self.assertIsNone(widget._keyboard_sync_retry_job)
+        self.assertFalse(widget._keyboard_sync_user_wants_on)
+        self.assertEqual(submitted, [widget._stop_or_reset_keyboard_sync])
+
+    def test_scheduled_retry_is_skipped_after_user_turned_sync_off(self):
+        widget = _make_keyboard_widget(recovery="auto")
+        widget._keyboard_sync_user_wants_on = False
+        started = []
+        widget._begin_keyboard_sync_enable = lambda generation: started.append(generation)
+        widget._run_keyboard_sync_retry()
+        self.assertEqual(started, [])
+
+    def test_runtime_fault_is_reconciled_once_while_retry_is_pending(self):
+        widget = _make_keyboard_widget(recovery="auto")
+        widget.keyboard_sync_var.set(True)
+        widget._keyboard_sync_desired = True
+        widget._reconcile_keyboard_sync_state()
+        self.assertEqual(len(widget.root.scheduled), 1)
+        widget._reconcile_keyboard_sync_state()
+        self.assertEqual(len(widget.root.scheduled), 1)
+
+    def test_clean_disable_with_advisory_warning_stays_clickable(self):
+        widget = _make_keyboard_widget(state=hr_widget_module.KeyboardSyncState.OEM_ONLY)
+        widget.keyboard_sync.last_warning = "post-stop probe timed out"
+        widget._complete_keyboard_sync_disable(
+            SimpleNamespace(result=lambda: True),
+            generation=1,
+        )
+        self.assertEqual(widget.keyboard_sync_checkbox.options["state"], "normal")
+        self.assertIn("post-stop probe timed out", widget._keyboard_sync_tooltip.text)
+
+
 class MirrorStatusTests(unittest.TestCase):
     """While MIRRORing, the link-status loop and the relayed-bpm callback both
     write to the same caption. Only the loop must yield: update_data(text)

@@ -7,13 +7,14 @@ import os
 import sys
 import signal
 import ctypes
-import json
 import queue
 import socket
 import cProfile, pstats, atexit
+import logging
 import tempfile
 import wave
 from array import array
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 try:
@@ -58,29 +59,38 @@ KEYBOARD_BRIGHTNESS_LATENCY_LEAD_SECONDS = 0.025
 # Standard Bluetooth LE Heart Rate UUID
 HR_MEASUREMENT_UUID = "00002a37-0000-1000-8000-00805f9b34fb"
 
-_AGENT_LOG_PATH = r"h:\Desktop\widgets\hr_widget\.cursor\debug-e0ee23.log"
-_agent_log_lock = threading.Lock()
-_agent_last_hr_monotonic = None
-_agent_mirror_takeover = False
+KEYBOARD_SYNC_AUTO_START_DELAY_SECONDS = 15.0
+KEYBOARD_SYNC_RETRY_DELAYS_SECONDS = (30.0, 120.0, 600.0)
+KEYBOARD_SYNC_HEALTHY_RESET_SECONDS = 600.0
+
+_LOG = logging.getLogger("hr_widget")
+_LOG.addHandler(logging.NullHandler())
+LOG_FILE_PATH = (
+    Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "hr_widget" / "logs" / "hr_widget.log"
+)
 
 
-def _agent_log(location, message, data, hypothesis_id):
-    payload = {
-        "sessionId": "e0ee23",
-        "runId": "pre-fix",
-        "hypothesisId": hypothesis_id,
-        "location": location,
-        "message": message,
-        "data": data,
-        "timestamp": int(time.time() * 1000),
-    }
+def setup_file_logging(path=LOG_FILE_PATH):
+    """Attach a rotating log file for widget and keyboard-sync diagnostics.
+
+    Called only from ``__main__`` so imports (and tests) never write logs.
+    """
     try:
-        line = json.dumps(payload, default=str) + "\n"
-        with _agent_log_lock:
-            with open(_AGENT_LOG_PATH, "a", encoding="utf-8") as handle:
-                handle.write(line)
-    except Exception:
-        pass
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            path, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+        )
+    except OSError as exc:
+        print(f"[logging] File logging unavailable: {exc}")
+        return None
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    )
+    for name in ("hr_widget", "keyboard_sync"):
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+    return handler
 
 # --- PROFILING SETUP ---
 profiler = cProfile.Profile()
@@ -280,6 +290,14 @@ class HeartRateWidget:
             self._keyboard_sync_opt_in and keyboard_sync_default_on
         )
         self._keyboard_sync_desired = False
+        # The user's standing intent (default-on or a confirmed toggle), kept
+        # separate from _keyboard_sync_desired, which tracks in-flight work.
+        self._keyboard_sync_user_wants_on = self._keyboard_sync_auto_start_pending
+        self._keyboard_sync_user_confirmed = self._keyboard_sync_auto_start_pending
+        self._keyboard_sync_auto_start_not_before = None
+        self._keyboard_sync_retry_job = None
+        self._keyboard_sync_retry_attempt = 0
+        self._keyboard_sync_enabled_at = None
         self._keyboard_sync_generation = 0
         self._keyboard_sync_future = None
         self._keyboard_color_request_future = None
@@ -378,7 +396,8 @@ class HeartRateWidget:
         # The background event loop publishes a readiness handshake only after
         # its shutdown event exists. No keyboard work is accepted before then.
         self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
-        ToolTip(self.keyboard_sync_checkbox, keyboard_sync_tip)
+        self._keyboard_sync_base_tip = keyboard_sync_tip
+        self._keyboard_sync_tooltip = ToolTip(self.keyboard_sync_checkbox, keyboard_sync_tip)
 
         # Construction stays inert. Default-on activation occurs only after the
         # background loop is ready and the signed broker completes its safety probe.
@@ -1166,21 +1185,6 @@ class HeartRateWidget:
         if not self._bpm_data_is_stale(monotonic_now):
             return False
 
-        # #region agent log
-        now_m = time.perf_counter() if monotonic_now is None else monotonic_now
-        last_m = getattr(self, "last_bpm_received_monotonic", None)
-        _agent_log(
-            "hr_widget.py:_expire_stale_bpm",
-            "stale bpm expired",
-            {
-                "bpm": self.current_bpm,
-                "age_s": None if last_m is None else round(now_m - last_m, 1),
-                "status": self.status_text,
-                "role": sync_link_ref.role if sync_link_ref else None,
-            },
-            "C",
-        )
-        # #endregion
         self.current_bpm = 0
         self.last_received_bpm = 0
         self.status_text = "-- BPM"
@@ -1297,20 +1301,7 @@ class HeartRateWidget:
             messagebox.showinfo("Pairing Code", f"Pairing code set to: {updated}", parent=self.root)
 
     def on_sync_role_change(self, role, peer_name):
-        # #region agent log
-        _agent_log(
-            "hr_widget.py:on_sync_role_change",
-            "sync role changed",
-            {
-                "role": role,
-                "has_peer": bool(peer_name),
-                "bpm": self.current_bpm,
-                "local_fitbit": bool(sync_link_ref and sync_link_ref._fitbit_connected),
-                "peer_fitbit": bool(sync_link_ref and sync_link_ref._peer_fitbit_connected),
-            },
-            "B",
-        )
-        # #endregion
+        _LOG.info("Sync role changed to %s", role)
         # A stale last_sent_bpm cache could make update_nickname() wrongly
         # believe Discord already shows the right value after regaining HOST
         # (if the current bpm happens to match whatever we last wrote before
@@ -1420,6 +1411,22 @@ class HeartRateWidget:
         ):
             return
         if ready.is_set() and self._keyboard_sync_auto_start_pending:
+            # Let the BLE scan/connect and the rest of startup settle before
+            # the first broker probe competes with them.
+            now = time.monotonic()
+            not_before = getattr(self, "_keyboard_sync_auto_start_not_before", None)
+            if not_before is None:
+                self._keyboard_sync_auto_start_not_before = (
+                    now + KEYBOARD_SYNC_AUTO_START_DELAY_SECONDS
+                )
+                self._style_toggle(
+                    self.keyboard_sync_checkbox,
+                    False,
+                    "Keyboard sync (starting soon)",
+                )
+                return
+            if now < not_before:
+                return
             self._keyboard_sync_auto_start_pending = False
             self._keyboard_sync_generation += 1
             generation = self._keyboard_sync_generation
@@ -1449,6 +1456,126 @@ class HeartRateWidget:
         return getattr(fault, "message", None) or (
             "No qualified, reversible Clevo lighting-only IPC backend is available."
         )
+
+    def _set_keyboard_sync_tip(self, detail=None):
+        tooltip = getattr(self, "_keyboard_sync_tooltip", None)
+        if tooltip is None:
+            return
+        base = getattr(self, "_keyboard_sync_base_tip", "")
+        tooltip.text = f"{base}\n\n{detail}" if detail else base
+
+    def _cancel_keyboard_sync_retry(self):
+        job = getattr(self, "_keyboard_sync_retry_job", None)
+        self._keyboard_sync_retry_job = None
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _format_retry_delay(seconds):
+        if seconds >= 60:
+            return f"{int(round(seconds / 60))} min"
+        return f"{int(round(seconds))} s"
+
+    def _handle_keyboard_sync_fault(self):
+        """Render a BLOCKED/QUARANTINED controller according to its recovery class.
+
+        auto   - schedule a backoff retry while the user still wants sync on.
+        manual - stay off but clickable; a click resets and re-enables.
+        none   - broker ownership or a write outcome is unknown; restart only.
+        """
+        fault = getattr(self.keyboard_sync, "fault", None)
+        recovery = getattr(fault, "recovery", "none") if fault is not None else "none"
+        message = self._keyboard_sync_failure_message()
+        code = getattr(fault, "code", "UNKNOWN")
+        print(f"[keyboard sync] {code} ({recovery}): {message}")
+        _LOG.warning("Keyboard sync fault %s (recovery=%s): %s", code, recovery, message)
+        self._cancel_keyboard_sync_retry()
+
+        enabled_at = getattr(self, "_keyboard_sync_enabled_at", None)
+        if (
+            enabled_at is not None
+            and time.monotonic() - enabled_at >= KEYBOARD_SYNC_HEALTHY_RESET_SECONDS
+        ):
+            self._keyboard_sync_retry_attempt = 0
+        self._keyboard_sync_enabled_at = None
+
+        attempt = getattr(self, "_keyboard_sync_retry_attempt", 0)
+        if (
+            recovery == "auto"
+            and getattr(self, "_keyboard_sync_user_wants_on", False)
+            and attempt < len(KEYBOARD_SYNC_RETRY_DELAYS_SECONDS)
+            and not globals().get("_shutdown_initiated", False)
+        ):
+            delay = KEYBOARD_SYNC_RETRY_DELAYS_SECONDS[attempt]
+            self._keyboard_sync_retry_attempt = attempt + 1
+            when = self._format_retry_delay(delay)
+            # Shown as on: clicking it now turns sync off and cancels retries.
+            self._updating_keyboard_sync_var = True
+            try:
+                self.keyboard_sync_var.set(True)
+                self._style_toggle(
+                    self.keyboard_sync_checkbox,
+                    True,
+                    f"Keyboard sync (retrying in {when})",
+                )
+            finally:
+                self._updating_keyboard_sync_var = False
+            self.keyboard_sync_checkbox.config(state=tk.NORMAL, cursor="hand2")
+            self._set_keyboard_sync_tip(
+                f"Last problem: {message}\nRetrying automatically in {when}. "
+                "Click to turn keyboard sync off."
+            )
+            self._keyboard_sync_retry_job = self.root.after(
+                int(delay * 1000),
+                self._run_keyboard_sync_retry,
+            )
+            return
+
+        if recovery in {"auto", "manual"}:
+            self._render_keyboard_sync_off("Keyboard sync — click to retry")
+            self.keyboard_sync_checkbox.config(state=tk.NORMAL, cursor="hand2")
+            self._set_keyboard_sync_tip(f"Last problem: {message}\nClick to retry.")
+            return
+
+        self._render_keyboard_sync_off("Keyboard sync blocked — restart widget")
+        self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
+        self._set_keyboard_sync_tip(
+            f"Last problem: {message}\n"
+            "Keyboard sync stays off until the widget is restarted."
+        )
+
+    def _run_keyboard_sync_retry(self):
+        self._keyboard_sync_retry_job = None
+        if (
+            globals().get("_shutdown_initiated", False)
+            or not getattr(self, "_keyboard_sync_user_wants_on", False)
+            or self._keyboard_sync_desired
+            or self._keyboard_sync_future is not None
+        ):
+            return
+        self._keyboard_sync_generation += 1
+        self._begin_keyboard_sync_enable(self._keyboard_sync_generation)
+
+    async def _recover_and_enable_keyboard_sync(self):
+        """Reset a recoverable fault (if any), then start a fresh session."""
+        if self.keyboard_sync.state in {
+            KeyboardSyncState.BLOCKED,
+            KeyboardSyncState.QUARANTINED,
+        }:
+            await self.keyboard_sync.reset()
+        return await self.keyboard_sync.enable()
+
+    async def _stop_or_reset_keyboard_sync(self):
+        """Turn sync off: disable a session, or clear a recoverable fault."""
+        if self.keyboard_sync.state in {
+            KeyboardSyncState.BLOCKED,
+            KeyboardSyncState.QUARANTINED,
+        }:
+            return await self.keyboard_sync.reset()
+        return await self.keyboard_sync.disable()
 
     def _complete_keyboard_sync_enable(self, completed, generation):
         try:
@@ -1480,28 +1607,20 @@ class HeartRateWidget:
             self._last_requested_keyboard_color = None
             self._last_requested_keyboard_brightness = None
             self._last_keyboard_brightness_request_time = float("-inf")
+            self._keyboard_sync_enabled_at = time.monotonic()
+            self._set_keyboard_sync_tip(None)
             return
 
         self._keyboard_sync_desired = False
-        quarantined = self.keyboard_sync.state is KeyboardSyncState.QUARANTINED
-        self._render_keyboard_sync_off(
-            "Keyboard sync blocked"
-        )
         if self.keyboard_sync.state in {
             KeyboardSyncState.BLOCKED,
             KeyboardSyncState.QUARANTINED,
         }:
-            self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
-        message = self._keyboard_sync_failure_message()
-        print(f"[keyboard sync] {message}")
-        try:
-            messagebox.showwarning(
-                "Keyboard sync quarantined" if quarantined else "Keyboard sync unavailable",
-                message,
-                parent=self.root,
-            )
-        except Exception:
-            pass
+            self._handle_keyboard_sync_fault()
+            return
+        # Enable declined without a fault (e.g. the controller was closed).
+        self._render_keyboard_sync_off("Keyboard sync blocked")
+        print(f"[keyboard sync] {self._keyboard_sync_failure_message()}")
 
     def _complete_keyboard_sync_disable(self, completed, generation):
         try:
@@ -1512,14 +1631,19 @@ class HeartRateWidget:
         if generation != self._keyboard_sync_generation:
             return
         self._keyboard_sync_future = None
-        if not stopped or self.keyboard_sync.state == KeyboardSyncState.QUARANTINED:
-            self._render_keyboard_sync_off("Keyboard sync blocked")
-            self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
-        elif self.keyboard_sync.state == KeyboardSyncState.BLOCKED:
-            self._render_keyboard_sync_off("Keyboard sync blocked")
+        self._keyboard_sync_enabled_at = None
+        state = self.keyboard_sync.state
+        if state in {KeyboardSyncState.BLOCKED, KeyboardSyncState.QUARANTINED}:
+            # The user asked for off, so a recoverable fault is never retried
+            # automatically; _handle_keyboard_sync_fault sees user_wants_on False.
+            self._handle_keyboard_sync_fault()
+        elif not stopped:
+            self._render_keyboard_sync_off("Keyboard sync blocked — restart widget")
             self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
         else:
             self._render_keyboard_sync_off()
+            warning = getattr(self.keyboard_sync, "last_warning", None)
+            self._set_keyboard_sync_tip(f"Note: {warning}" if warning else None)
             if self._keyboard_sync_opt_in and not globals().get("_shutdown_initiated", False):
                 self.keyboard_sync_checkbox.config(state=tk.NORMAL, cursor="hand2")
 
@@ -1533,6 +1657,9 @@ class HeartRateWidget:
 
         if not requested_on:
             self._keyboard_sync_desired = False
+            self._keyboard_sync_user_wants_on = False
+            self._keyboard_sync_auto_start_pending = False
+            self._cancel_keyboard_sync_retry()
             self._style_toggle(
                 self.keyboard_sync_checkbox,
                 True,
@@ -1540,7 +1667,7 @@ class HeartRateWidget:
             )
             self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
             self._keyboard_sync_future = self._submit_keyboard_sync(
-                self.keyboard_sync.disable,
+                self._stop_or_reset_keyboard_sync,
                 lambda completed: self._complete_keyboard_sync_disable(
                     completed,
                     generation,
@@ -1556,18 +1683,25 @@ class HeartRateWidget:
             self._render_keyboard_sync_off("Keyboard sync blocked")
             return
 
-        confirmed = messagebox.askyesno(
-            "Enable experimental keyboard sync?",
-            "This feature sends only acknowledged color and pulse-brightness commands "
-            "through a qualified OEM lighting-only route. It will remain off if that route "
-            "cannot be proven. Clevo FnKey and CPU-profile control must remain active.",
-            parent=self.root,
-        )
-        if not confirmed:
-            self._keyboard_sync_desired = False
-            self._render_keyboard_sync_off()
-            return
+        if not getattr(self, "_keyboard_sync_user_confirmed", False):
+            confirmed = messagebox.askyesno(
+                "Enable experimental keyboard sync?",
+                "This feature sends only acknowledged color and pulse-brightness commands "
+                "through a qualified OEM lighting-only route. It will remain off if that route "
+                "cannot be proven. Clevo FnKey and CPU-profile control must remain active.",
+                parent=self.root,
+            )
+            if not confirmed:
+                self._keyboard_sync_desired = False
+                self._render_keyboard_sync_off()
+                return
+            self._keyboard_sync_user_confirmed = True
 
+        # An explicit click is a fresh start: retry now and restart the backoff.
+        self._keyboard_sync_user_wants_on = True
+        self._keyboard_sync_auto_start_pending = False
+        self._keyboard_sync_retry_attempt = 0
+        self._cancel_keyboard_sync_retry()
         self._begin_keyboard_sync_enable(generation)
 
     def _begin_keyboard_sync_enable(self, generation):
@@ -1579,7 +1713,7 @@ class HeartRateWidget:
             "Keyboard sync starting…",
         )
         self._keyboard_sync_future = self._submit_keyboard_sync(
-            self.keyboard_sync.enable,
+            self._recover_and_enable_keyboard_sync,
             lambda completed: self._complete_keyboard_sync_enable(
                 completed,
                 generation,
@@ -1588,14 +1722,9 @@ class HeartRateWidget:
         if self._keyboard_sync_future is None:
             self._keyboard_sync_desired = False
             self._render_keyboard_sync_off("Keyboard sync blocked")
-            try:
-                messagebox.showwarning(
-                    "Keyboard sync unavailable",
-                    "The widget background worker is not ready. Keyboard sync stayed off.",
-                    parent=self.root,
-                )
-            except Exception:
-                pass
+            self._set_keyboard_sync_tip(
+                "The widget background worker is not ready. Keyboard sync stayed off."
+            )
 
     def _complete_keyboard_color_request(self, completed, requested_color, generation):
         if self._keyboard_color_request_future is completed:
@@ -1668,29 +1797,11 @@ class HeartRateWidget:
     def _complete_keyboard_brightness_request(self, completed, requested_level, generation):
         if self._keyboard_brightness_request_future is completed:
             self._keyboard_brightness_request_future = None
-        error = None
         try:
             accepted = bool(completed.result())
         except Exception as exc:
             accepted = False
-            error = f"{type(exc).__name__}: {exc}"
-            print(f"[keyboard sync] Brightness request failed: {error}")
-        # #region agent log
-        sent_at = getattr(self, "_agent_brightness_sent_at", None)
-        _agent_log(
-            "hr_widget.py:_complete_keyboard_brightness_request",
-            "brightness request finished",
-            {
-                "accepted": accepted,
-                "level": requested_level,
-                "error": error,
-                "age_s": None if sent_at is None else round(time.perf_counter() - sent_at, 3),
-                "state": str(self.keyboard_sync.state),
-                "bpm": self.current_bpm,
-            },
-            "D",
-        )
-        # #endregion
+            print(f"[keyboard sync] Brightness request failed: {type(exc).__name__}: {exc}")
         if (
             accepted
             and generation == self._keyboard_sync_generation
@@ -1699,45 +1810,6 @@ class HeartRateWidget:
             self._last_requested_keyboard_brightness = requested_level
 
     def _request_current_keyboard_brightness(self, monotonic_now):
-        # #region agent log
-        diag = None
-        if (
-            self._keyboard_brightness_request_future is not None
-            and self._keyboard_sync_desired
-            and self.keyboard_sync.enabled
-        ):
-            pending_for = monotonic_now - getattr(self, "_agent_brightness_sent_at", monotonic_now)
-            if pending_for >= 0.4 and monotonic_now - getattr(self, "_agent_last_stall_log", 0.0) >= 1.0:
-                self._agent_last_stall_log = monotonic_now
-                diag = {
-                    "kind": "stall",
-                    "pending_s": round(pending_for, 3),
-                    "bpm": self.current_bpm,
-                    "phase": round(self.pulse_phase, 3),
-                    "last_level": self._last_requested_keyboard_brightness,
-                    "state": str(self.keyboard_sync.state),
-                    "status": self.status_text,
-                }
-        elif (
-            self._keyboard_sync_desired
-            and not self.keyboard_sync.enabled
-            and monotonic_now - getattr(self, "_agent_last_kb_off_log", 0.0) >= 5.0
-        ):
-            self._agent_last_kb_off_log = monotonic_now
-            diag = {
-                "kind": "not_enabled",
-                "state": str(self.keyboard_sync.state),
-                "bpm": self.current_bpm,
-                "status": self.status_text,
-            }
-        if diag:
-            _agent_log(
-                "hr_widget.py:_request_current_keyboard_brightness",
-                "brightness path blocked",
-                diag,
-                "D",
-            )
-        # #endregion
         if (
             not self._keyboard_sync_desired
             or self._keyboard_sync_future is not None
@@ -1783,22 +1855,6 @@ class HeartRateWidget:
 
         generation = self._keyboard_sync_generation
         self._last_keyboard_brightness_request_time = monotonic_now
-        self._agent_brightness_sent_at = monotonic_now
-        # #region agent log
-        _agent_log(
-            "hr_widget.py:_request_current_keyboard_brightness",
-            "brightness queued",
-            {
-                "level": requested_level,
-                "bpm": self.current_bpm,
-                "phase": round(self.pulse_phase, 3),
-                "sin": round(math.sin(self.pulse_phase), 3),
-                "status": self.status_text,
-                "state": str(self.keyboard_sync.state),
-            },
-            "E",
-        )
-        # #endregion
         self._keyboard_brightness_request_future = self._submit_keyboard_sync(
             lambda: self.keyboard_sync.request_brightness(requested_level),
             lambda completed: self._complete_keyboard_brightness_request(
@@ -1816,20 +1872,23 @@ class HeartRateWidget:
             KeyboardSyncState.QUARANTINED,
         }:
             return
+        # A retry is already scheduled for this fault; don't re-handle it.
+        if getattr(self, "_keyboard_sync_retry_job", None) is not None:
+            return
+        # Only react to a session that faulted while it was running; enable
+        # and disable completions render their own outcomes.
+        if self._keyboard_sync_future is not None:
+            return
         if self.keyboard_sync_var.get() or self._keyboard_sync_desired:
             self._keyboard_sync_desired = False
             self._keyboard_sync_generation += 1
-            label = (
-                "Keyboard sync blocked"
-                if self.keyboard_sync.state == KeyboardSyncState.QUARANTINED
-                else "Keyboard sync blocked"
-            )
-            self._render_keyboard_sync_off(label)
-            self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
+            self._handle_keyboard_sync_fault()
 
     def _prepare_keyboard_sync_for_suspend(self):
         """Make resume default to OEM-only control before hibernation begins."""
         self._keyboard_sync_desired = False
+        self._keyboard_sync_user_wants_on = False
+        self._cancel_keyboard_sync_retry()
         self._keyboard_sync_generation += 1
         self._style_toggle(
             self.keyboard_sync_checkbox,
@@ -1843,6 +1902,12 @@ class HeartRateWidget:
             self._render_keyboard_sync_off()
             if self._keyboard_sync_opt_in:
                 self.keyboard_sync_checkbox.config(state=tk.NORMAL, cursor="hand2")
+            return
+        if self.keyboard_sync.state in {
+            KeyboardSyncState.BLOCKED,
+            KeyboardSyncState.QUARANTINED,
+        }:
+            self._handle_keyboard_sync_fault()
             return
         self._render_keyboard_sync_off("Keyboard sync blocked")
         self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
@@ -2264,26 +2329,8 @@ async def _hibernate_after_keyboard_sync(app):
 
 def hr_handler(sender, data, app):
     global _screen_off_triggered, _last_screen_off, _below_threshold_start_time, _bot_ref
-    global _agent_last_hr_monotonic
 
-    now_m = time.perf_counter()
-    gap_s = None if _agent_last_hr_monotonic is None else now_m - _agent_last_hr_monotonic
-    _agent_last_hr_monotonic = now_m
     ignored_mirror = bool(sync_link_ref and sync_link_ref.role == ROLE_MIRROR)
-    # #region agent log
-    if gap_s is None or gap_s >= 2.0 or ignored_mirror:
-        _agent_log(
-            "hr_widget.py:hr_handler",
-            "hr notification",
-            {
-                "bpm": data[1] if len(data) > 1 else None,
-                "gap_s": None if gap_s is None else round(gap_s, 3),
-                "ignored_mirror": ignored_mirror,
-                "role": sync_link_ref.role if sync_link_ref else None,
-            },
-            "B" if ignored_mirror else "C",
-        )
-    # #endregion
 
     # CRITICAL: If we are in MIRROR mode, ignore local BLE data.
     # The LAN relay is our primary source of truth now.
@@ -2378,8 +2425,6 @@ async def scan_and_connect(app):
                 continue
             else:
                 print("Mirror data stale (>30s). Attempting to take over HOST role...")
-                global _agent_mirror_takeover
-                _agent_mirror_takeover = True
                 # We don't force-change the role here, we just fall through
                 # to the scanning phase. If we find the Fitbit, notify_fitbit_state(True)
                 # will trigger a role negotiation that makes us the HOST.
@@ -2488,7 +2533,6 @@ async def scan_and_connect(app):
                         sync_link_ref.notify_fitbit_state(True)
 
                     connected_at = time.perf_counter()
-                    next_watch = connected_at + 15.0
                     while client.is_connected:
                         await asyncio.sleep(1)
                         if sync_link_ref and sync_link_ref.role == ROLE_MIRROR:
@@ -2496,34 +2540,6 @@ async def scan_and_connect(app):
                             # ownership; ignoring its readings alone retains BLE.
                             drop_reason = "role-mirror"
                             break
-                        # #region agent log
-                        now_m = time.perf_counter()
-                        if now_m >= next_watch:
-                            next_watch = now_m + 15.0
-                            since_hr = (
-                                None
-                                if _agent_last_hr_monotonic is None
-                                else round(now_m - _agent_last_hr_monotonic, 3)
-                            )
-                            _agent_log(
-                                "hr_widget.py:scan_and_connect",
-                                "ble link watch",
-                                {
-                                    "connected_s": round(now_m - connected_at, 1),
-                                    "since_hr_s": since_hr,
-                                    "is_connected": bool(client.is_connected),
-                                    "disconnect_callback": disconnect_seen,
-                                    "bpm": app.current_bpm,
-                                    "role": sync_link_ref.role if sync_link_ref else None,
-                                    "kb_state": str(app.keyboard_sync.state),
-                                    "kb_enabled": bool(app.keyboard_sync.enabled),
-                                    "brightness_in_flight": app._keyboard_brightness_request_future is not None,
-                                    "last_level": app._last_requested_keyboard_brightness,
-                                    "status": app.status_text,
-                                },
-                                "A",
-                            )
-                        # #endregion
 
                 except Exception as e:
                     notify_error = f"{type(e).__name__}: {e}"
@@ -2553,32 +2569,17 @@ async def scan_and_connect(app):
             target_device = None
             await asyncio.sleep(3.0)
         finally:
-            # #region agent log
             if session_started or drop_reason != "context-exit":
-                now_m = session_ended_at if session_ended_at is not None else time.perf_counter()
-                since_hr = (
-                    None
-                    if _agent_last_hr_monotonic is None
-                    else round(now_m - _agent_last_hr_monotonic, 3)
+                ended_at = session_ended_at if session_ended_at is not None else time.perf_counter()
+                _LOG.info(
+                    "BLE session ended: reason=%s disconnect_callback=%s notify_error=%s "
+                    "connected_s=%.1f address_tail=%s",
+                    drop_reason,
+                    disconnect_seen,
+                    notify_error,
+                    ended_at - connected_at,
+                    address_tail,
                 )
-                _agent_log(
-                    "hr_widget.py:scan_and_connect",
-                    "ble session ended",
-                    {
-                        "reason": drop_reason,
-                        "disconnect_callback": disconnect_seen,
-                        "notify_error": notify_error,
-                        "connected_s": round(now_m - connected_at, 1),
-                        "since_hr_s": since_hr,
-                        "bpm": getattr(app, "current_bpm", None),
-                        "role": sync_link_ref.role if sync_link_ref else None,
-                        "mirror_takeover": _agent_mirror_takeover,
-                        "address_tail": address_tail,
-                    },
-                    "B" if drop_reason == "role-mirror" or _agent_mirror_takeover else "A",
-                )
-                _agent_mirror_takeover = False
-            # #endregion
 
 # --- MAIN ASYNC LOOP (runs BLE + Discord together) ---
 
@@ -2886,6 +2887,7 @@ if __name__ == "__main__":
         experimental_clevo_ipc and "--keyboard-sync-off" not in sys.argv[1:]
     )
     setup_profiling()
+    setup_file_logging()
     signal.signal(signal.SIGINT, signal_handler)
     
     # Tell Windows this is a distinct app to ensure the taskbar uses the custom icon instead of python.exe

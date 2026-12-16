@@ -1179,6 +1179,8 @@ class KeyboardSyncRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.to_thread(time.sleep, 0.02)
                 return await super().verify_oem_health(lease_id)
 
+        # The deliberate stall is expected; keep asyncio debug mode quiet.
+        asyncio.get_running_loop().slow_callback_duration = 1.0
         controller = KeyboardSyncController(StallingHealthBackend(), health_timeout=0.2)
         self.assertTrue(await controller.enable())
         self.assertEqual(controller.state, KeyboardSyncState.ACTIVE_IDLE)
