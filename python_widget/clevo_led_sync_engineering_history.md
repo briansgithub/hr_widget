@@ -228,6 +228,41 @@ If an apply or cleanup outcome is uncertain, the HR Widget stops LED writes and
 marks its own feature blocked or quarantined. This is an application safety
 state, not Windows, antivirus, or Clevo quarantining the system.
 
+## Recovery model (2026-12)
+
+Field diagnosis on machine1 showed that nearly every real fault was a read-only
+`--probe` health check, not a lighting write. The widget launched a packaged
+probe process every second with a 2 s deadline, judged that deadline on the
+shared asyncio loop (whose own synchronous process spawns and system stalls,
+such as a VSS snapshot, made on-time results look late), quarantined on a
+single slow probe, and treated `BLOCKED`/`QUARANTINED` as terminal until the
+widget restarted. A slow post-stop probe also quarantined sessions that had
+already stopped cleanly.
+
+The controller now classifies every fault by recovery:
+
+- **auto**: transient failures with a confirmed broker stop (probe, start, or
+  initial-verification timeouts and errors; two consecutive slow or unavailable
+  periodic probes). The widget retries after 30 s, 2 min, and 10 min, then
+  offers "click to retry".
+- **manual**: typed OEM evidence changed (FnKey identity, services, package, or
+  broker NACK `OEM_LIGHTING_RECLAIMED`/`OEM_HEALTH_CHANGED`/`OEM_STATE_CHANGED`).
+  The user's OEM choice wins; only a click retries.
+- **none**: an apply/ACK outcome is unknown or the broker stop is unconfirmed.
+  This stays a hard quarantine until restart, as before.
+
+A guarded `reset()` returns to `OEM_ONLY` only for `auto`/`manual` faults with a
+confirmed broker stop. The periodic probe runs every 30 s with a 6 s budget in a
+worker thread, because the broker already re-verifies FnKey identity, services,
+and persisted LED state around every write. Deadlines charge only time the event
+loop was responsive, so a loop stall cannot by itself expire a result. Once
+restore and stop are confirmed, the post-stop probe is advisory. Recoverable
+runtime faults ask the live broker to restore lighting (`STOP`) before it is
+killed. Unknown-outcome faults still kill immediately. Default-on auto-start
+waits 15 s after startup. Diagnostics go to
+`%LOCALAPPDATA%\hr_widget\logs\hr_widget.log` via the `keyboard_sync` and
+`hr_widget` loggers.
+
 ## Verification
 
 The final LED-focused suite passed 88 tests, covering allowlist blocking,
