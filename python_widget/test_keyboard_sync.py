@@ -1,4 +1,6 @@
 import asyncio
+import subprocess
+import threading
 import time
 import unittest
 from dataclasses import replace
@@ -16,7 +18,9 @@ from keyboard_sync import (
     FakeBackend,
     JsonLineProtocol,
     KeyboardSyncController,
+    KeyboardSyncError,
     KeyboardSyncState,
+    ProbeUnavailableError,
     ProtocolValidationError,
     ReadOnlySystemSnapshot,
     REQUIRED_BACKEND_CAPABILITIES,
@@ -63,40 +67,86 @@ def snapshot_for_target(target):
 
 
 class KeyboardSyncControllerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_health_probe_uses_probe_budget_instead_of_write_budget(self) -> None:
+    async def test_health_probe_uses_health_budget_instead_of_write_budget(self) -> None:
         class SlowHealthBackend(FakeBackend):
             async def verify_oem_health(self, lease_id):
                 await asyncio.sleep(0.03)
                 return await super().verify_oem_health(lease_id)
 
         controller = KeyboardSyncController(
-            SlowHealthBackend(), apply_timeout=0.01, probe_timeout=0.2
+            SlowHealthBackend(), apply_timeout=0.01, health_timeout=0.2
         )
         self.assertTrue(await controller.enable())
         self.assertTrue(await controller.disable())
+        self.assertIsNone(controller.last_warning)
 
     async def test_cancelled_read_only_probe_reaps_its_process(self) -> None:
-        started = asyncio.Event()
+        started = threading.Event()
+        killed = threading.Event()
 
-        async def communicate():
+        def communicate(timeout=None):
             started.set()
-            await asyncio.Event().wait()
+            killed.wait(5)
+            return b"", b""
 
-        process = AsyncMock()
-        process.returncode = None
+        process = Mock()
         process.communicate.side_effect = communicate
-        process.kill = Mock()
+        process.poll.side_effect = lambda: 1 if killed.is_set() else None
+        process.kill.side_effect = killed.set
+        process.returncode = 1
         backend = ClevoIpcBackend(enable_real_broker=True)
         with patch("keyboard_sync.shutil.which", return_value="broker.exe"), patch(
-            "keyboard_sync.asyncio.create_subprocess_exec", return_value=process
-        ):
+            "keyboard_sync.subprocess.Popen", return_value=process
+        ) as popen:
             probe = asyncio.create_task(backend._run_probe_process())
-            await asyncio.wait_for(started.wait(), timeout=1)
+            self.assertTrue(await asyncio.to_thread(started.wait, 1))
             probe.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await probe
         process.kill.assert_called_once()
-        process.wait.assert_awaited_once()
+        self.assertEqual(process.communicate.call_count, 1)
+        self.assertEqual(popen.call_args.args[0], ["broker.exe", "--probe"])
+
+    async def test_probe_process_spawns_off_the_event_loop_thread(self) -> None:
+        payload = b'{"status": "ok"}'
+
+        def communicate(timeout=None):
+            return payload, b""
+
+        process = Mock()
+        process.communicate.side_effect = communicate
+        process.poll.return_value = 0
+        process.returncode = 0
+
+        def slow_popen(*_args, **_kwargs):
+            # A blocking CreateProcess must happen off the event loop thread.
+            self.assertIsNot(threading.current_thread(), threading.main_thread())
+            return process
+
+        backend = ClevoIpcBackend(enable_real_broker=True)
+        with patch("keyboard_sync.shutil.which", return_value="broker.exe"), patch(
+            "keyboard_sync.subprocess.Popen", side_effect=slow_popen
+        ):
+            result = await backend._run_probe_process()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["_exit_code"], 0)
+
+    async def test_probe_timeout_is_measured_in_its_worker_thread(self) -> None:
+        def communicate(timeout=None):
+            if process.kill.called:
+                return b"", b""
+            raise subprocess.TimeoutExpired("broker.exe", timeout)
+
+        process = Mock()
+        process.communicate.side_effect = communicate
+        process.poll.return_value = None
+        backend = ClevoIpcBackend(enable_real_broker=True)
+        with patch("keyboard_sync.shutil.which", return_value="broker.exe"), patch(
+            "keyboard_sync.subprocess.Popen", return_value=process
+        ):
+            with self.assertRaises(ProbeUnavailableError):
+                await backend._run_probe_process()
+        process.kill.assert_called_once()
 
     async def test_default_is_oem_only_and_hardware_free(self) -> None:
         backend = FakeBackend()
@@ -721,7 +771,10 @@ class KeyboardSyncControllerTests(unittest.IsolatedAsyncioTestCase):
         controller = KeyboardSyncController(
             backend,
             apply_timeout=0.01,
-            probe_timeout=0.1,
+            health_timeout=0.1,
+            # With a miss limit of one, a single late result must revoke the
+            # queued write; the default limit is covered separately.
+            health_miss_limit=1,
             health_sleeper=tick.sleep,
         )
         self.assertTrue(await controller.enable())
@@ -790,7 +843,10 @@ class KeyboardSyncControllerTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(await controller.request_static_color(StaticColor(4, 5, 6)))
         await controller.wait_until_idle(timeout=1.0)
-        starts = [request.deadline_monotonic - 1.0 for request in backend.applied_requests]
+        starts = [
+            request.deadline_monotonic - KeyboardSyncController.OPERATION_TIMEOUT_SECONDS
+            for request in backend.applied_requests
+        ]
         self.assertEqual(len(starts), 2)
         self.assertAlmostEqual(starts[0], 0.9)
         self.assertGreaterEqual(starts[1] - starts[0], 0.1)
@@ -1087,6 +1143,311 @@ class KeyboardSyncControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await controller.enable())
         self.assertEqual(backend.probe_count, 2)
         self.assertTrue(await controller.shutdown())
+
+
+class HealthTicks:
+    """Health sleeper that advances only when the test releases a tick."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self._permits = asyncio.Semaphore(0)
+
+    async def sleep(self, _duration: float) -> None:
+        self.calls += 1
+        await self._permits.acquire()
+
+    def release(self, count: int = 1) -> None:
+        for _ in range(count):
+            self._permits.release()
+
+
+async def wait_until(predicate, timeout: float = 1.0) -> None:
+    async def poll() -> None:
+        while not predicate():
+            await asyncio.sleep(0.001)
+
+    await asyncio.wait_for(poll(), timeout=timeout)
+
+
+class KeyboardSyncRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_event_loop_stall_does_not_expire_an_on_time_result(self) -> None:
+        class StallingHealthBackend(FakeBackend):
+            async def verify_oem_health(self, lease_id: str) -> BackendVerification:
+                # Freeze the shared loop well past the budget while the probe
+                # itself finishes on time in a worker thread.
+                asyncio.get_running_loop().call_soon(time.sleep, 0.5)
+                await asyncio.to_thread(time.sleep, 0.02)
+                return await super().verify_oem_health(lease_id)
+
+        controller = KeyboardSyncController(StallingHealthBackend(), health_timeout=0.2)
+        self.assertTrue(await controller.enable())
+        self.assertEqual(controller.state, KeyboardSyncState.ACTIVE_IDLE)
+        self.assertTrue(await controller.shutdown())
+
+    async def test_start_timeout_is_auto_recoverable_after_confirmed_stop(self) -> None:
+        class SometimesSlowStartBackend(FakeBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.slow = True
+
+            async def start(self, lease_id: str) -> BackendStart:
+                if self.slow:
+                    await asyncio.sleep(60)
+                return await super().start(lease_id)
+
+        backend = SometimesSlowStartBackend()
+        controller = KeyboardSyncController(backend, start_timeout=0.05)
+        self.assertFalse(await controller.enable())
+        self.assertEqual(controller.state, KeyboardSyncState.QUARANTINED)
+        self.assertEqual(controller.fault.recovery, "auto")
+        self.assertTrue(controller.broker_stop_confirmed)
+        self.assertTrue(controller.can_reset)
+
+        self.assertTrue(await controller.reset())
+        self.assertEqual(controller.state, KeyboardSyncState.OEM_ONLY)
+        self.assertIsNone(controller.fault)
+        self.assertEqual(controller.last_fault.code, "START_FAILED")
+
+        backend.slow = False
+        self.assertTrue(await controller.enable(), controller.fault)
+        self.assertEqual(backend.probe_count, 2)
+        self.assertIsNone(controller.last_fault)
+        self.assertTrue(await controller.shutdown())
+
+    async def test_probe_timeout_block_is_auto_recoverable(self) -> None:
+        class SlowProbeBackend(FakeBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.slow = True
+
+            async def probe(self):
+                if self.slow:
+                    await asyncio.sleep(60)
+                return await super().probe()
+
+        backend = SlowProbeBackend()
+        controller = KeyboardSyncController(backend, probe_timeout=0.05)
+        self.assertFalse(await controller.enable())
+        self.assertEqual(controller.state, KeyboardSyncState.BLOCKED)
+        self.assertEqual(controller.fault.code, "PROBE_TIMEOUT")
+        self.assertEqual(controller.fault.recovery, "auto")
+        self.assertTrue(await controller.reset())
+        backend.slow = False
+        self.assertTrue(await controller.enable(), controller.fault)
+        self.assertTrue(await controller.shutdown())
+
+    async def test_reset_is_refused_when_broker_stop_is_unconfirmed(self) -> None:
+        class SlowStartBackend(FakeBackend):
+            async def start(self, lease_id: str) -> BackendStart:
+                await asyncio.sleep(60)
+                return await super().start(lease_id)
+
+        backend = SlowStartBackend(stop_error=RuntimeError("stop failed"))
+        controller = KeyboardSyncController(backend, start_timeout=0.01)
+        self.assertFalse(await controller.enable())
+        self.assertEqual(controller.state, KeyboardSyncState.QUARANTINED)
+        self.assertFalse(controller.broker_stop_confirmed)
+        self.assertEqual(controller.fault.recovery, "none")
+        self.assertFalse(controller.can_reset)
+        self.assertFalse(await controller.reset())
+        self.assertEqual(controller.state, KeyboardSyncState.QUARANTINED)
+
+    async def test_reset_is_refused_after_unknown_write_outcome(self) -> None:
+        gate = asyncio.Event()
+        backend = FakeBackend(apply_gate=gate)
+        controller = KeyboardSyncController(backend, apply_timeout=0.01)
+        self.assertTrue(await controller.enable())
+        self.assertTrue(await controller.request_static_color(StaticColor(1, 2, 3)))
+        await controller.wait_until_idle(timeout=1.0)
+
+        self.assertEqual(controller.fault.code, "APPLY_TIMEOUT")
+        self.assertEqual(controller.fault.recovery, "none")
+        self.assertTrue(controller.broker_stop_confirmed)
+        self.assertFalse(await controller.reset())
+        self.assertEqual(controller.state, KeyboardSyncState.QUARANTINED)
+        # An unknown write outcome is never followed by a restore attempt.
+        self.assertEqual(backend.restore_count, 0)
+
+    async def test_reset_is_refused_after_shutdown(self) -> None:
+        class SlowStartBackend(FakeBackend):
+            async def start(self, lease_id: str) -> BackendStart:
+                await asyncio.sleep(60)
+                return await super().start(lease_id)
+
+        controller = KeyboardSyncController(SlowStartBackend(), start_timeout=0.01)
+        self.assertFalse(await controller.enable())
+        await controller.shutdown()
+        self.assertFalse(await controller.reset())
+        self.assertFalse(await controller.enable())
+
+    async def test_single_slow_health_check_is_tolerated(self) -> None:
+        class FlakyHealthBackend(FakeBackend):
+            async def verify_oem_health(self, lease_id: str) -> BackendVerification:
+                if self.health_count == 1:
+                    self.health_count += 1
+                    raise ProbeUnavailableError("The broker read-only probe timed out.")
+                return await super().verify_oem_health(lease_id)
+
+        ticks = HealthTicks()
+        backend = FlakyHealthBackend()
+        controller = KeyboardSyncController(backend, health_sleeper=ticks.sleep)
+        self.assertTrue(await controller.enable())
+        ticks.release(2)
+        await wait_until(lambda: ticks.calls >= 3)
+
+        self.assertEqual(controller.state, KeyboardSyncState.ACTIVE_IDLE)
+        self.assertEqual(backend.health_count, 3)
+        self.assertTrue(await controller.request_static_color(StaticColor(1, 2, 3)))
+        await controller.wait_until_idle(timeout=1.0)
+        self.assertEqual(controller.applied_color, StaticColor(1, 2, 3))
+        self.assertTrue(await controller.shutdown())
+
+    async def test_slow_health_check_does_not_revoke_a_queued_write(self) -> None:
+        class GatedSlowHealthBackend(FakeBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.runtime_started = asyncio.Event()
+
+            async def verify_oem_health(self, lease_id: str) -> BackendVerification:
+                if self.health_count >= 1:
+                    self.health_count += 1
+                    self.runtime_started.set()
+                    await asyncio.Event().wait()
+                return await super().verify_oem_health(lease_id)
+
+        ticks = HealthTicks()
+        backend = GatedSlowHealthBackend()
+        controller = KeyboardSyncController(
+            backend, health_timeout=0.05, health_sleeper=ticks.sleep
+        )
+        self.assertTrue(await controller.enable())
+        ticks.release()
+        await asyncio.wait_for(backend.runtime_started.wait(), timeout=1.0)
+        self.assertTrue(await controller.request_static_color(StaticColor(1, 2, 3)))
+        await wait_until(lambda: controller.applied_color == StaticColor(1, 2, 3))
+        self.assertEqual(controller.state, KeyboardSyncState.ACTIVE_IDLE)
+        self.assertTrue(await controller.shutdown())
+
+    async def test_repeated_slow_health_checks_quarantine_with_auto_recovery(self) -> None:
+        class UnavailableHealthBackend(FakeBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.unavailable = True
+
+            async def verify_oem_health(self, lease_id: str) -> BackendVerification:
+                if self.health_count >= 1 and self.unavailable:
+                    self.health_count += 1
+                    raise ProbeUnavailableError("The broker read-only probe timed out.")
+                return await super().verify_oem_health(lease_id)
+
+        ticks = HealthTicks()
+        backend = UnavailableHealthBackend()
+        controller = KeyboardSyncController(backend, health_sleeper=ticks.sleep)
+        self.assertTrue(await controller.enable())
+        self.assertTrue(await controller.request_static_color(StaticColor(1, 2, 3)))
+        await controller.wait_until_idle(timeout=1.0)
+        ticks.release(2)
+        await wait_until(lambda: controller.state is KeyboardSyncState.QUARANTINED)
+        await controller.wait_until_idle(timeout=1.0)
+
+        self.assertEqual(controller.fault.code, "OEM_HEALTH_LOST")
+        self.assertEqual(controller.fault.recovery, "auto")
+        self.assertEqual(backend.health_count, 3)
+        # The live broker is asked to restore OEM lighting before it is killed.
+        self.assertEqual(backend.restore_count, 1)
+        self.assertLess(backend.calls.index("restore"), backend.calls.index("stop"))
+        self.assertEqual(backend.current_color, backend.original_color)
+        self.assertTrue(await controller.reset())
+        backend.unavailable = False
+        self.assertTrue(await controller.enable(), controller.fault)
+        self.assertTrue(await controller.shutdown())
+
+    async def test_typed_unsafe_health_quarantines_with_manual_recovery(self) -> None:
+        ticks = HealthTicks()
+        backend = FakeBackend()
+        controller = KeyboardSyncController(backend, health_sleeper=ticks.sleep)
+        self.assertTrue(await controller.enable())
+        backend.health_ok = False
+        ticks.release()
+        await wait_until(lambda: controller.state is KeyboardSyncState.QUARANTINED)
+        await controller.wait_until_idle(timeout=1.0)
+
+        self.assertEqual(controller.fault.recovery, "manual")
+        self.assertEqual(backend.health_count, 2)
+        self.assertLess(backend.calls.index("restore"), backend.calls.index("stop"))
+        self.assertTrue(controller.can_reset)
+
+    async def test_typed_backend_error_in_health_check_is_unsafe(self) -> None:
+        class BlockedPreflightBackend(FakeBackend):
+            async def verify_oem_health(self, lease_id: str) -> BackendVerification:
+                if self.health_count >= 1:
+                    self.health_count += 1
+                    raise BackendUnavailableError("Broker preflight blocked.")
+                return await super().verify_oem_health(lease_id)
+
+        ticks = HealthTicks()
+        backend = BlockedPreflightBackend()
+        controller = KeyboardSyncController(backend, health_sleeper=ticks.sleep)
+        self.assertTrue(await controller.enable())
+        ticks.release()
+        await wait_until(lambda: controller.state is KeyboardSyncState.QUARANTINED)
+        self.assertEqual(controller.fault.recovery, "manual")
+        self.assertEqual(backend.health_count, 2)
+
+    async def test_oem_reclaimed_nack_quarantines_with_manual_recovery(self) -> None:
+        backend = FakeBackend(
+            apply_error=KeyboardSyncError(
+                "Broker rejected lighting command: OEM_LIGHTING_RECLAIMED"
+            )
+        )
+        controller = KeyboardSyncController(backend)
+        self.assertTrue(await controller.enable())
+        self.assertTrue(await controller.request_static_color(StaticColor(1, 2, 3)))
+        await controller.wait_until_idle(timeout=1.0)
+
+        self.assertEqual(controller.state, KeyboardSyncState.QUARANTINED)
+        self.assertEqual(controller.fault.code, "OEM_LIGHTING_RECLAIMED")
+        self.assertEqual(controller.fault.recovery, "manual")
+        self.assertEqual(len(backend.applied_requests), 1)
+        self.assertTrue(await controller.reset())
+
+    async def test_post_stop_verification_failure_is_advisory(self) -> None:
+        class PostStopSlowBackend(FakeBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fail_next_health = False
+
+            async def restore_original_lighting(self) -> RestoreAck:
+                self.fail_next_health = True
+                return await super().restore_original_lighting()
+
+            async def verify_oem_health(self, lease_id: str) -> BackendVerification:
+                if self.fail_next_health:
+                    self.fail_next_health = False
+                    raise ProbeUnavailableError("The broker read-only probe timed out.")
+                return await super().verify_oem_health(lease_id)
+
+        backend = PostStopSlowBackend()
+        controller = KeyboardSyncController(backend)
+        self.assertTrue(await controller.enable())
+        self.assertTrue(await controller.disable())
+
+        self.assertEqual(controller.state, KeyboardSyncState.OEM_ONLY)
+        self.assertIsNone(controller.fault)
+        self.assertIn("timed out", controller.last_warning)
+        self.assertEqual(backend.restore_count, 1)
+        self.assertEqual(backend.stop_count, 1)
+        self.assertTrue(await controller.enable())
+        self.assertIsNone(controller.last_warning)
+        self.assertTrue(await controller.shutdown())
+
+    async def test_health_defaults_are_tolerant(self) -> None:
+        self.assertGreaterEqual(KeyboardSyncController.HEALTH_INTERVAL_SECONDS, 30.0)
+        self.assertGreaterEqual(KeyboardSyncController.HEALTH_MISS_LIMIT, 2)
+        with self.assertRaises(ValueError):
+            KeyboardSyncController(FakeBackend(), health_miss_limit=0)
+        with self.assertRaises(ValueError):
+            KeyboardSyncController(FakeBackend(), health_timeout=0)
 
 
 class JsonLineProtocolTests(unittest.TestCase):

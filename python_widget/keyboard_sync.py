@@ -10,37 +10,79 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import json
+import logging
 import math
 import shutil
+import subprocess
 import threading
 import time
 import uuid
-
-_AGENT_LOG_PATH = r"h:\Desktop\widgets\hr_widget\.cursor\debug-e0ee23.log"
-_agent_log_lock = threading.Lock()
-
-
-def _agent_log(location, message, data, hypothesis_id):
-    payload = {
-        "sessionId": "e0ee23",
-        "runId": "pre-fix",
-        "hypothesisId": hypothesis_id,
-        "location": location,
-        "message": message,
-        "data": data,
-        "timestamp": int(time.time() * 1000),
-    }
-    try:
-        line = json.dumps(payload, default=str) + "\n"
-        with _agent_log_lock:
-            with open(_AGENT_LOG_PATH, "a", encoding="utf-8") as handle:
-                handle.write(line)
-    except Exception:
-        pass
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any, Awaitable, Callable, Literal, Mapping
+
+_LOG = logging.getLogger("keyboard_sync")
+# The application attaches real handlers; importing this module never prints.
+_LOG.addHandler(logging.NullHandler())
+
+FaultRecovery = Literal["auto", "manual", "none"]
+
+
+class _ResponsiveDeadline:
+    """A deadline that charges only time during which the event loop ran.
+
+    Wall-clock deadlines judged on a shared event loop misfire when the loop
+    itself stalls (a synchronous process spawn, GIL contention, a VSS freeze):
+    an operation that finished on time is *noticed* late and rejected.  This
+    budget advances by at most ``tick + 0.05`` seconds per observation, so a
+    loop stall alone cannot expire it, while a genuinely hung operation is
+    still bounded because the timer keeps observing while the loop runs.
+    """
+
+    def __init__(self, budget: float) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._budget = float(budget)
+        self._consumed = 0.0
+        self._last = self._loop.time()
+        self._tick = min(0.1, max(self._budget / 4.0, 0.001))
+        self._cap = self._tick + 0.05
+
+    def observe(self) -> bool:
+        """Charge elapsed time and report whether the budget is spent."""
+        now = self._loop.time()
+        self._consumed += min(max(now - self._last, 0.0), self._cap)
+        self._last = now
+        return self._consumed >= self._budget
+
+    async def run_timer(self) -> None:
+        while not self.observe():
+            await asyncio.sleep(min(self._tick, max(self._budget - self._consumed, 0.0)))
+
+
+async def _await_settled(task: asyncio.Future[Any]) -> None:
+    """Wait for ``task`` to finish, re-cancelling it on caller cancellation.
+
+    Mirrors ``asyncio.wait_for``: a cancellation-resistant operation keeps the
+    caller (and any lock it holds) waiting, so cleanup can never overtake it.
+    The caller's cancellation is re-raised once the task has settled.
+    """
+
+    caller_cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                break
+            caller_cancelled = True
+            task.cancel()
+        except BaseException:
+            break
+    if not task.cancelled():
+        task.exception()  # Mark any exception retrieved.
+    if caller_cancelled:
+        raise asyncio.CancelledError
 
 
 class KeyboardSyncState(str, Enum):
@@ -61,6 +103,14 @@ class KeyboardSyncError(RuntimeError):
 
 class BackendUnavailableError(KeyboardSyncError):
     """Raised when no qualified lighting-only backend is available."""
+
+
+class ProbeUnavailableError(BackendUnavailableError):
+    """The read-only probe could not produce evidence (slow, missing, killed).
+
+    Unlike other backend errors this carries no claim that the OEM stack is
+    unsafe, so periodic health checks treat it as a tolerable miss.
+    """
 
 
 class ProtocolValidationError(KeyboardSyncError):
@@ -232,6 +282,13 @@ class ControllerFault:
     code: str
     message: str
     unknown_outcome: bool
+    # How the session may recover once the broker stop is confirmed:
+    # "auto"   - transient (slow/unavailable probe, start timeout); the UI may
+    #            retry with backoff.
+    # "manual" - typed OEM evidence changed (the user's OEM choice wins); only
+    #            an explicit user action may retry.
+    # "none"   - a write outcome or broker ownership is unknown; restart only.
+    recovery: FaultRecovery = "none"
 
 
 @dataclass(frozen=True)
@@ -520,6 +577,60 @@ class _WindowsBrokerGuard:
             self._mutex = 0
 
 
+class _ProbeProcessRunner:
+    """Run one read-only ``--probe`` child entirely inside a worker thread."""
+
+    _CREATE_NO_WINDOW = 0x08000000
+
+    def __init__(self, executable: str, timeout: float) -> None:
+        self._executable = executable
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._process: subprocess.Popen[bytes] | None = None
+        self._cancelled = False
+
+    def run(self) -> tuple[bytes, bytes, int, float]:
+        started = time.monotonic()
+        if self._cancelled:
+            raise ProbeUnavailableError("The broker read-only probe was cancelled.")
+        process = subprocess.Popen(
+            [self._executable, "--probe"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=self._CREATE_NO_WINDOW,
+        )
+        with self._lock:
+            self._process = process
+            cancelled = self._cancelled
+        if cancelled:
+            self._kill(process)
+        try:
+            stdout, stderr = process.communicate(timeout=self._timeout)
+        except subprocess.TimeoutExpired:
+            self._kill(process)
+            process.communicate()
+            raise ProbeUnavailableError("The broker read-only probe timed out.") from None
+        if self._cancelled:
+            raise ProbeUnavailableError("The broker read-only probe was cancelled.")
+        return stdout, stderr, process.returncode, time.monotonic() - started
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            process = self._process
+        if process is not None:
+            self._kill(process)
+
+    @staticmethod
+    def _kill(process: subprocess.Popen[bytes]) -> None:
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+
 class ClevoIpcBackend(KeyboardLightingBackend):
     """Exact-machine packaged broker using only fixed lighting command 103."""
 
@@ -528,6 +639,8 @@ class ClevoIpcBackend(KeyboardLightingBackend):
     _BACKEND_VERSION = "0.2.7"
     _PACKAGE_PREFIX = "HRWidget.ClevoBroker.Experimental_0.2.7.0_x64__"
     _HARDWARE_IDENTITY = "Micro Electronics Inc|1520|PB50EF-G"
+    # Bound on the read-only probe child itself, measured in its worker thread.
+    PROBE_PROCESS_TIMEOUT_SECONDS = 5.0
     _REASON = (
         "Keyboard sync is unavailable unless this session explicitly enables "
         "the installed experimental packaged broker."
@@ -550,6 +663,8 @@ class ClevoIpcBackend(KeyboardLightingBackend):
         self._original_color: StaticColor | None = None
 
     async def probe(self) -> BackendProbe:
+        # Every session must re-qualify against fresh read-only evidence.
+        self._probe_payload = None
         if self._snapshot_provider is not None:
             try:
                 self.last_snapshot = await self._snapshot_provider.snapshot()
@@ -600,7 +715,7 @@ class ClevoIpcBackend(KeyboardLightingBackend):
         if self._process is not None:
             raise KeyboardSyncError("A packaged broker session is already active.")
 
-        executable = shutil.which(self._ALIAS)
+        executable = await asyncio.to_thread(shutil.which, self._ALIAS)
         if not executable:
             raise BackendUnavailableError("The experimental broker execution alias is unavailable.")
 
@@ -804,41 +919,45 @@ class ClevoIpcBackend(KeyboardLightingBackend):
         return JsonLineProtocol.decode(line)
 
     async def _run_probe_process(self) -> dict[str, Any]:
-        executable = shutil.which(self._ALIAS)
+        # CreateProcess and AppX activation run in a worker thread so they can
+        # never stall the shared event loop, and the probe's own timeout is
+        # measured in that thread rather than by when the loop notices.
+        executable = await asyncio.to_thread(shutil.which, self._ALIAS)
         if not executable:
             raise BackendUnavailableError("The experimental broker execution alias is unavailable.")
-        process = await asyncio.create_subprocess_exec(
-            executable,
-            "--probe",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            creationflags=0x08000000,
-        )
+        runner = _ProbeProcessRunner(executable, self.PROBE_PROCESS_TIMEOUT_SECONDS)
+        worker = asyncio.ensure_future(asyncio.to_thread(runner.run))
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=2.0)
-        except asyncio.TimeoutError:
-            process.kill()
-            await process.wait()
-            raise BackendUnavailableError("The broker read-only probe timed out.") from None
+            stdout, stderr, returncode, elapsed = await asyncio.shield(worker)
         except asyncio.CancelledError:
             # The controller can expire a health check before this probe's own
             # timeout. Reap only our read-only child before releasing its slot.
-            if process.returncode is None:
-                process.kill()
-            await process.wait()
+            runner.cancel()
+            try:
+                await asyncio.shield(worker)
+            except BaseException:
+                pass
             raise
-        if len(stdout) > JsonLineProtocol.MAX_LINE_BYTES or not stdout:
-            raise ProtocolValidationError("The broker probe response was empty or oversized.")
+        if elapsed >= 1.0:
+            _LOG.warning("Broker read-only probe took %.2f s", elapsed)
+        if not stdout:
+            detail = stderr.decode("utf-8", errors="replace").strip()
+            raise ProbeUnavailableError(
+                f"The broker probe exited {returncode} without a response."
+                + (f" {detail}" if detail else "")
+            )
+        if len(stdout) > JsonLineProtocol.MAX_LINE_BYTES:
+            raise ProtocolValidationError("The broker probe response was oversized.")
         try:
             payload = json.loads(stdout)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ProtocolValidationError("The broker probe response was invalid JSON.") from exc
         if not isinstance(payload, dict):
             raise ProtocolValidationError("The broker probe response root was not an object.")
-        payload["_exit_code"] = process.returncode
-        if process.returncode not in {0, 4}:
+        payload["_exit_code"] = returncode
+        if returncode not in {0, 4}:
             detail = stderr.decode("utf-8", errors="replace").strip()
-            raise BackendUnavailableError(payload.get("error") or detail or "Broker probe failed.")
+            raise ProbeUnavailableError(payload.get("error") or detail or "Broker probe failed.")
         return payload
 
     def _validate_probe_payload(self, payload: Mapping[str, Any]) -> None:
@@ -1316,11 +1435,23 @@ class KeyboardSyncController:
     """Serialized, default-off controller with fail-closed apply semantics."""
 
     MINIMUM_INTERVAL_SECONDS = 0.1
-    HEALTH_INTERVAL_SECONDS = 1.0
-    HELLO_TIMEOUT_SECONDS = 2.0
-    OPERATION_TIMEOUT_SECONDS = 1.0
-    STOP_TIMEOUT_SECONDS = 2.0
+    # The broker re-verifies FnKey identity, services and persisted LED state
+    # around every write, so the periodic read-only probe is a backstop, not
+    # the safety boundary. Launching a packaged process every second caused
+    # more faults than it caught.
+    MINIMUM_HEALTH_INTERVAL_SECONDS = 1.0
+    HEALTH_INTERVAL_SECONDS = 30.0
+    HEALTH_TIMEOUT_SECONDS = 6.0
+    HEALTH_MISS_LIMIT = 2
+    HELLO_TIMEOUT_SECONDS = 5.0
+    OPERATION_TIMEOUT_SECONDS = 3.0
+    STOP_TIMEOUT_SECONDS = 4.0
     _PACING_SLEEP_FLOOR_SECONDS = 0.000001
+    _MANUAL_RECOVERY_NACKS = (
+        "OEM_LIGHTING_RECLAIMED",
+        "OEM_HEALTH_CHANGED",
+        "OEM_STATE_CHANGED",
+    )
 
     _ALLOWED_TRANSITIONS: dict[KeyboardSyncState, frozenset[KeyboardSyncState]] = {
         KeyboardSyncState.OEM_ONLY: frozenset(
@@ -1344,8 +1475,12 @@ class KeyboardSyncController:
         KeyboardSyncState.VERIFYING: frozenset(
             {KeyboardSyncState.OEM_ONLY, KeyboardSyncState.QUARANTINED}
         ),
-        KeyboardSyncState.BLOCKED: frozenset({KeyboardSyncState.QUARANTINED}),
-        KeyboardSyncState.QUARANTINED: frozenset(),
+        # The OEM_ONLY exits are used only by reset(), which requires a
+        # confirmed broker stop and a recoverable fault.
+        KeyboardSyncState.BLOCKED: frozenset(
+            {KeyboardSyncState.QUARANTINED, KeyboardSyncState.OEM_ONLY}
+        ),
+        KeyboardSyncState.QUARANTINED: frozenset({KeyboardSyncState.OEM_ONLY}),
     }
 
     def __init__(
@@ -1358,6 +1493,8 @@ class KeyboardSyncController:
         start_timeout: float = HELLO_TIMEOUT_SECONDS,
         stop_timeout: float = STOP_TIMEOUT_SECONDS,
         health_interval: float = HEALTH_INTERVAL_SECONDS,
+        health_timeout: float = HEALTH_TIMEOUT_SECONDS,
+        health_miss_limit: int = HEALTH_MISS_LIMIT,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
         health_sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -1374,8 +1511,19 @@ class KeyboardSyncController:
             raise ValueError("start_timeout must be finite and positive")
         if not math.isfinite(stop_timeout) or stop_timeout <= 0:
             raise ValueError("stop_timeout must be finite and positive")
-        if not math.isfinite(health_interval) or health_interval < self.HEALTH_INTERVAL_SECONDS:
+        if (
+            not math.isfinite(health_interval)
+            or health_interval < self.MINIMUM_HEALTH_INTERVAL_SECONDS
+        ):
             raise ValueError("health_interval must be at least 1.0 second")
+        if not math.isfinite(health_timeout) or health_timeout <= 0:
+            raise ValueError("health_timeout must be finite and positive")
+        if (
+            isinstance(health_miss_limit, bool)
+            or not isinstance(health_miss_limit, int)
+            or health_miss_limit < 1
+        ):
+            raise ValueError("health_miss_limit must be a positive integer")
 
         self._backend = backend or ClevoIpcBackend()
         self._min_apply_interval = float(min_apply_interval)
@@ -1384,12 +1532,17 @@ class KeyboardSyncController:
         self._start_timeout = float(start_timeout)
         self._stop_timeout = float(stop_timeout)
         self._health_interval = float(health_interval)
+        self._health_timeout = float(health_timeout)
+        self._health_miss_limit = health_miss_limit
+        self._health_misses = 0
         self._clock = clock
         self._sleep = sleeper
         self._health_sleep = health_sleeper
 
         self._state = KeyboardSyncState.OEM_ONLY
         self._fault: ControllerFault | None = None
+        self._last_fault: ControllerFault | None = None
+        self._last_warning: str | None = None
         self._probe: BackendProbe | None = None
         self._start: BackendStart | None = None
         self._lease_id: str | None = None
@@ -1451,6 +1604,26 @@ class KeyboardSyncController:
         return self._fault
 
     @property
+    def last_fault(self) -> ControllerFault | None:
+        """The current fault, or the one cleared by the most recent reset()."""
+        return self._fault or self._last_fault
+
+    @property
+    def last_warning(self) -> str | None:
+        """Advisory problem from the last clean disable (e.g. a slow post-stop probe)."""
+        return self._last_warning
+
+    @property
+    def can_reset(self) -> bool:
+        return (
+            not self._closed
+            and self._state in {KeyboardSyncState.BLOCKED, KeyboardSyncState.QUARANTINED}
+            and not self._backend_may_be_running
+            and self._fault is not None
+            and self._fault.recovery != "none"
+        )
+
+    @property
     def closed(self) -> bool:
         return self._closed
 
@@ -1472,19 +1645,34 @@ class KeyboardSyncController:
         """Reject late results while preserving serialized operation ordering.
 
         A qualified broker must propagate cancellation within the negotiated
-        bound.  ``asyncio.wait_for`` intentionally remains awaited when a
+        bound.  Like ``asyncio.wait_for``, this remains awaited when a
         defective backend suppresses cancellation, so the caller continues to
         own the operation lock and cleanup cannot overtake a still-running
-        write.  The post-return clock check prevents that late value from ever
-        being accepted as an ACK or STOPPED response.
+        write.  A result observed after the budget is spent is never accepted
+        as an ACK or STOPPED response.  The budget is a responsive-loop budget
+        (see ``_ResponsiveDeadline``), so an event-loop stall alone cannot
+        turn an on-time result into a timeout.
         """
 
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        result = await asyncio.wait_for(operation, timeout=timeout)
-        if loop.time() >= deadline:
-            raise asyncio.TimeoutError
-        return result
+        deadline = _ResponsiveDeadline(timeout)
+        operation_task = asyncio.ensure_future(operation)
+        timer_task = asyncio.create_task(deadline.run_timer())
+        try:
+            await asyncio.wait(
+                {operation_task, timer_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except asyncio.CancelledError:
+            timer_task.cancel()
+            operation_task.cancel()
+            await _await_settled(operation_task)
+            raise
+        timer_task.cancel()
+        if operation_task.done() and not deadline.observe():
+            return operation_task.result()
+        operation_task.cancel()
+        await _await_settled(operation_task)
+        raise asyncio.TimeoutError
 
     def _observe_detached_terminal_task(self, task: asyncio.Task[Any]) -> None:
         """Discard a terminal/read-only result that arrived after timeout."""
@@ -1511,12 +1699,11 @@ class KeyboardSyncController:
         A late result is consumed but can never update controller state.
         """
 
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
+        deadline = _ResponsiveDeadline(timeout)
         operation_task = asyncio.ensure_future(operation)
-        timer_task = asyncio.create_task(asyncio.sleep(timeout))
+        timer_task = asyncio.create_task(deadline.run_timer())
         try:
-            done, _ = await asyncio.wait(
+            await asyncio.wait(
                 {operation_task, timer_task},
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -1527,11 +1714,7 @@ class KeyboardSyncController:
             timer_task.add_done_callback(self._observe_detached_terminal_task)
             raise
 
-        if (
-            operation_task in done
-            and timer_task not in done
-            and loop.time() < deadline
-        ):
+        if operation_task.done() and not deadline.observe():
             timer_task.cancel()
             timer_task.add_done_callback(self._observe_detached_terminal_task)
             return operation_task.result()
@@ -1541,6 +1724,25 @@ class KeyboardSyncController:
         self._track_detached_terminal_task(operation_task)
         timer_task.add_done_callback(self._observe_detached_terminal_task)
         raise asyncio.TimeoutError
+
+    async def reset(self) -> bool:
+        """Return a recoverable BLOCKED/QUARANTINED session to OEM_ONLY.
+
+        Allowed only when the broker stop is positively confirmed and the fault
+        is not of the ``none`` class (unknown write outcome or uncertain broker
+        ownership). A later ``enable()`` re-probes from scratch.
+        """
+
+        async with self._lifecycle_lock:
+            async with self._state_lock:
+                if not self.can_reset:
+                    return False
+                fault = self._fault
+                self._transition_unlocked(KeyboardSyncState.OEM_ONLY)
+                self._reset_session_unlocked()
+                self._last_fault = fault
+                self._idle_event.set()
+                return True
 
     async def enable(self) -> bool:
         """Explicitly probe and start a qualified backend.
@@ -1560,6 +1762,8 @@ class KeyboardSyncController:
                 if self._state is not KeyboardSyncState.OEM_ONLY:
                     return False
                 self._fault = None
+                self._last_warning = None
+                self._health_misses = 0
                 self._idle_event.clear()
                 self._transition_unlocked(KeyboardSyncState.PROBING)
 
@@ -1616,7 +1820,7 @@ class KeyboardSyncController:
                     stop_error = await self._stop_backend_once()
                     async with self._state_lock:
                         if stop_error is None:
-                            self._block_unlocked("UNSAFE_BACKEND", problem)
+                            self._block_unlocked("UNSAFE_BACKEND", problem, recovery="manual")
                         else:
                             self._quarantine_unlocked(
                                 "UNSAFE_BACKEND_STOP_FAILED",
@@ -1628,8 +1832,9 @@ class KeyboardSyncController:
                 async with self._state_lock:
                     self._start = started
 
-                verification_problem = await self._verification_problem(lease_id)
-                if verification_problem is not None:
+                verification = await self._verification_problem(lease_id)
+                if verification is not None:
+                    kind, verification_problem = verification
                     stop_error = await self._stop_backend_once()
                     async with self._state_lock:
                         message = (
@@ -1637,7 +1842,11 @@ class KeyboardSyncController:
                             f"{verification_problem}"
                         )
                         if stop_error is None:
-                            self._block_unlocked("OEM_HEALTH_UNVERIFIED", message)
+                            self._block_unlocked(
+                                "OEM_HEALTH_UNVERIFIED",
+                                message,
+                                recovery="auto" if kind == "slow" else "manual",
+                            )
                         else:
                             self._quarantine_unlocked(
                                 "OEM_HEALTH_STOP_FAILED",
@@ -1648,6 +1857,7 @@ class KeyboardSyncController:
 
                 async with self._state_lock:
                     self._transition_unlocked(KeyboardSyncState.ACTIVE_IDLE)
+                    self._last_fault = None
                     self._idle_event.set()
                     self._health_task = asyncio.create_task(
                         self._health_loop(),
@@ -1795,7 +2005,7 @@ class KeyboardSyncController:
                     # no-earlier-than interval instead of spinning.
                     await self._sleep(max(delay, self._PACING_SLEEP_FLOOR_SECONDS))
 
-                quarantine: tuple[str, str] | None = None
+                quarantine: tuple[str, str] | tuple[str, str, FaultRecovery] | None = None
                 apply_cancelled = False
                 async with self._backend_operation_lock:
                     async with self._state_lock:
@@ -1889,35 +2099,26 @@ class KeyboardSyncController:
                                 "The backend did not acknowledge the apply before its deadline.",
                             )
                         except Exception as exc:
-                            quarantine = (
-                                "APPLY_FAILED",
-                                "The backend apply outcome is unknown: "
-                                f"{str(exc) or type(exc).__name__}",
-                            )
+                            detail = str(exc) or type(exc).__name__
+                            if any(code in detail for code in self._MANUAL_RECOVERY_NACKS):
+                                # The broker detected that the user or the OEM
+                                # app changed lighting; their choice wins.
+                                quarantine = (
+                                    "OEM_LIGHTING_RECLAIMED",
+                                    f"The OEM lighting state changed: {detail}",
+                                    "manual",
+                                )
+                            else:
+                                quarantine = (
+                                    "APPLY_FAILED",
+                                    f"The backend apply outcome is unknown: {detail}",
+                                )
                         else:
                             if not self._ack_matches(request, ack):
                                 quarantine = (
                                     "ACK_MISMATCH",
                                     "The backend acknowledgment did not match the in-flight request.",
                                 )
-
-                        # #region agent log
-                        if isinstance(request, BrightnessRequest):
-                            duration_s = self._clock() - started_at
-                            if quarantine is not None or duration_s >= 0.2:
-                                _agent_log(
-                                    "keyboard_sync.py:_apply_loop",
-                                    "brightness apply settled",
-                                    {
-                                        "level": request.level,
-                                        "sequence": request.sequence,
-                                        "quarantine": None if quarantine is None else quarantine[0],
-                                        "duration_ms": round(duration_s * 1000.0, 1),
-                                        "state": str(self._state),
-                                    },
-                                    "D",
-                                )
-                        # #endregion
 
                         async with self._state_lock:
                             if quarantine is not None:
@@ -2012,12 +2213,7 @@ class KeyboardSyncController:
             stop_error = await self._stop_backend_once()
             async with self._state_lock:
                 if stop_error is not None:
-                    existing = self._fault.message if self._fault else "Session quarantined."
-                    self._fault = ControllerFault(
-                        code=self._fault.code if self._fault else "QUARANTINED",
-                        message=f"{existing} Backend stop also failed: {stop_error}",
-                        unknown_outcome=True,
-                    )
+                    self._note_stop_failure_unlocked(stop_error, "QUARANTINED")
                 self._idle_event.set()
             return False
 
@@ -2042,12 +2238,8 @@ class KeyboardSyncController:
                 )
             stop_error = await self._stop_backend_once()
             async with self._state_lock:
-                if stop_error is not None and self._fault is not None:
-                    self._fault = ControllerFault(
-                        code=self._fault.code,
-                        message=f"{self._fault.message} Backend stop also failed: {stop_error}",
-                        unknown_outcome=True,
-                    )
+                if stop_error is not None:
+                    self._note_stop_failure_unlocked(stop_error, "INVALID_DRAIN_STATE")
                 self._idle_event.set()
             return False
 
@@ -2068,9 +2260,12 @@ class KeyboardSyncController:
             if stop_error is not None:
                 details.append(f"broker stop failed or timed out: {stop_error}")
             async with self._state_lock:
+                # A confirmed broker stop means no process can still write, so
+                # the user may explicitly retry; an unconfirmed stop may not.
                 self._quarantine_unlocked(
                     "DISABLE_FAILED",
                     "Clean backend shutdown failed: " + "; ".join(details),
+                    "manual" if stop_error is None else "none",
                 )
                 self._idle_event.set()
             return False
@@ -2089,20 +2284,19 @@ class KeyboardSyncController:
                 self._idle_event.set()
                 return False
 
-        verification_problem = await self._verification_problem(lease_id)
-        if verification_problem is not None:
-            async with self._state_lock:
-                self._quarantine_unlocked(
-                    "POST_STOP_OEM_HEALTH_FAILED",
-                    "Post-stop OEM health verification failed: "
-                    f"{verification_problem}",
-                )
-                self._idle_event.set()
-            return False
+        # Restore and broker stop are both confirmed, so the keyboard is back
+        # under OEM control. The post-stop probe is advisory: a slow or failed
+        # read-only probe must not strand an already-released session.
+        verification = await self._verification_problem(lease_id)
+        warning = None
+        if verification is not None:
+            warning = f"Post-stop OEM health verification failed: {verification[1]}"
+            _LOG.warning("%s", warning)
 
         async with self._state_lock:
             self._transition_unlocked(KeyboardSyncState.OEM_ONLY)
             self._reset_session_unlocked()
+            self._last_warning = warning
             self._idle_event.set()
         return True
 
@@ -2153,30 +2347,70 @@ class KeyboardSyncController:
         reason = str(exc) or type(exc).__name__
         detail = f" Backend stop also failed: {stop_error}" if stop_error else ""
         async with self._state_lock:
+            # No write is issued before start succeeds, so a start that failed
+            # or timed out is transient once the broker is confirmed stopped.
             self._quarantine_unlocked(
                 code,
                 f"{message} Cause: {reason}.{detail}",
+                "auto" if stop_error is None else "none",
             )
             self._idle_event.set()
 
-    async def _quarantine_runtime(self, code: str, message: str) -> None:
+    async def _quarantine_runtime(
+        self,
+        code: str,
+        message: str,
+        recovery: FaultRecovery = "none",
+    ) -> None:
         async with self._state_lock:
             self._pending_color = None
             self._pending_brightness = None
             self._inflight = None
             if self._state is not KeyboardSyncState.QUARANTINED:
-                self._quarantine_unlocked(code, message)
+                self._quarantine_unlocked(code, message, recovery)
+            fault = self._fault
         await self._stop_health_monitor()
+        if fault is not None and fault.recovery != "none":
+            await self._best_effort_restore()
         stop_error = await self._stop_backend_once()
         async with self._state_lock:
             if stop_error is not None:
-                existing = self._fault.message if self._fault else message
-                self._fault = ControllerFault(
-                    code=code,
-                    message=f"{existing} Backend stop also failed: {stop_error}",
-                    unknown_outcome=True,
-                )
+                self._note_stop_failure_unlocked(stop_error, code)
             self._idle_event.set()
+
+    async def _best_effort_restore(self) -> None:
+        """Ask a live broker to restore OEM lighting before it is killed.
+
+        Only used for recoverable faults, where no write outcome is unknown.
+        The broker's own persisted-state check keeps a user's OEM change from
+        being overwritten. Any failure simply falls through to the kill.
+        """
+
+        async with self._state_lock:
+            started = self._start
+            if (
+                started is None
+                or not self._backend_may_be_running
+                or self._stop_attempted
+                or self._inflight is not None
+            ):
+                return
+        problem = await self._restore_problem(started)
+        if problem is not None:
+            _LOG.warning("Best-effort lighting restore before stop failed: %s", problem)
+
+    def _note_stop_failure_unlocked(self, stop_error: str, default_code: str) -> None:
+        existing = self._fault
+        self._fault = ControllerFault(
+            code=existing.code if existing else default_code,
+            message=(
+                f"{existing.message if existing else 'Session quarantined.'} "
+                f"Backend stop also failed: {stop_error}"
+            ),
+            unknown_outcome=True,
+            recovery="none",
+        )
+        _LOG.error("Keyboard sync broker stop unconfirmed: %s", stop_error)
 
     async def _health_loop(self) -> None:
         current_task = asyncio.current_task()
@@ -2194,14 +2428,12 @@ class KeyboardSyncController:
                     await self._quarantine_runtime(
                         "HEALTH_MISSING_LEASE",
                         "Periodic OEM health verification had no active lease.",
+                        "manual",
                     )
                     return
-                problem = await self._periodic_verification_problem(lease_id)
-                if problem is not None:
-                    await self._quarantine_runtime(
-                        "OEM_HEALTH_LOST",
-                        f"Periodic OEM health verification failed: {problem}",
-                    )
+                fault = await self._periodic_verification_problem(lease_id)
+                if fault is not None:
+                    await self._quarantine_runtime(fault.code, fault.message, fault.recovery)
                     return
         except asyncio.CancelledError:
             async with self._state_lock:
@@ -2213,12 +2445,14 @@ class KeyboardSyncController:
                 await self._quarantine_runtime(
                     "HEALTH_MONITOR_CANCELLED",
                     "The OEM health monitor stopped while keyboard sync was active.",
+                    "manual",
                 )
             raise
         except Exception as exc:
             await self._quarantine_runtime(
                 "HEALTH_MONITOR_FAILED",
                 f"OEM health monitoring failed: {str(exc) or type(exc).__name__}",
+                "manual",
             )
         finally:
             async with self._state_lock:
@@ -2244,49 +2478,85 @@ class KeyboardSyncController:
             if self._health_task is task:
                 self._health_task = None
 
-    async def _verification_problem(self, lease_id: str) -> str | None:
+    async def _verification_problem(
+        self,
+        lease_id: str,
+    ) -> tuple[Literal["slow", "unsafe"], str] | None:
         async with self._backend_operation_lock:
             return await self._verification_problem_locked(lease_id)
 
-    async def _periodic_verification_problem(self, lease_id: str) -> str | None:
-        """Verify and revoke write permission before releasing the operation slot."""
+    async def _periodic_verification_problem(self, lease_id: str) -> ControllerFault | None:
+        """Verify and revoke write permission before releasing the operation slot.
+
+        A slow or unavailable read-only probe is tolerated until it misses
+        ``health_miss_limit`` times in a row (the broker still re-verifies
+        around every write). Typed unsafe evidence quarantines immediately.
+        """
         async with self._backend_operation_lock:
-            problem = await self._verification_problem_locked(lease_id)
-            if problem is None:
-                return None
+            verification = await self._verification_problem_locked(lease_id)
             async with self._state_lock:
+                if verification is None:
+                    self._health_misses = 0
+                    return None
+                kind, problem = verification
                 if self._state not in {
                     KeyboardSyncState.ACTIVE_IDLE,
                     KeyboardSyncState.APPLYING,
                 }:
                     return None
+                if kind == "slow":
+                    self._health_misses += 1
+                    if self._health_misses < self._health_miss_limit:
+                        _LOG.warning(
+                            "Tolerating slow OEM health check (%d/%d): %s",
+                            self._health_misses,
+                            self._health_miss_limit,
+                            problem,
+                        )
+                        return None
+                    recovery: FaultRecovery = "auto"
+                    message = (
+                        "Periodic OEM health verification was unavailable "
+                        f"{self._health_misses} times in a row: {problem}"
+                    )
+                else:
+                    recovery = "manual"
+                    message = f"Periodic OEM health verification failed: {problem}"
                 self._pending_color = None
                 self._pending_brightness = None
                 self._inflight = None
-                self._quarantine_unlocked(
-                    "OEM_HEALTH_LOST",
-                    f"Periodic OEM health verification failed: {problem}",
-                )
-            return problem
+                self._quarantine_unlocked("OEM_HEALTH_LOST", message, recovery)
+                return self._fault
 
-    async def _verification_problem_locked(self, lease_id: str) -> str | None:
+    async def _verification_problem_locked(
+        self,
+        lease_id: str,
+    ) -> tuple[Literal["slow", "unsafe"], str] | None:
         try:
             result = await self._await_backend_deadline(
                 self._backend.verify_oem_health(lease_id),
                 # Health verification launches a read-only probe process. Give
-                # it the probe budget rather than the shorter native-write ACK
+                # it its own budget rather than the shorter native-write ACK
                 # budget, which can expire on an ordinary process-start delay.
-                self._probe_timeout,
+                self._health_timeout,
             )
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
-            return "the read-only OEM health check timed out"
+            return "slow", "the read-only OEM health check timed out"
         except Exception as exc:
-            return "the read-only OEM health check failed: " + (
+            detail = "the read-only OEM health check failed: " + (
                 str(exc) or type(exc).__name__
             )
-        return self._validate_verification(result, lease_id)
+            # Typed backend errors (preflight blocked, identity mismatch) are
+            # evidence about the OEM stack; anything else (probe slow, killed,
+            # OS spawn error) only means no evidence was produced.
+            unsafe = isinstance(exc, KeyboardSyncError) and not isinstance(
+                exc, ProbeUnavailableError
+            )
+            return ("unsafe" if unsafe else "slow"), detail
+        problem = self._validate_verification(result, lease_id)
+        return None if problem is None else ("unsafe", problem)
 
     async def _restore_problem(self, started: BackendStart) -> str | None:
         try:
@@ -2433,19 +2703,38 @@ class KeyboardSyncController:
             and ack.level == request.level
         )
 
-    def _block_unlocked(self, code: str, message: str) -> None:
-        self._fault = ControllerFault(code=code, message=message, unknown_outcome=False)
+    def _block_unlocked(
+        self,
+        code: str,
+        message: str,
+        *,
+        recovery: FaultRecovery = "auto",
+    ) -> None:
+        self._fault = ControllerFault(
+            code=code,
+            message=message,
+            unknown_outcome=False,
+            recovery=recovery,
+        )
+        _LOG.warning("Keyboard sync blocked [%s, recovery=%s]: %s", code, recovery, message)
         self._transition_unlocked(KeyboardSyncState.BLOCKED)
         self._idle_event.set()
 
-    def _quarantine_unlocked(self, code: str, message: str) -> None:
-        _agent_log(
-            "keyboard_sync.py:_quarantine_unlocked",
-            "keyboard sync fault",
-            {"code": code, "message": message},
-            "D",
+    def _quarantine_unlocked(
+        self,
+        code: str,
+        message: str,
+        recovery: FaultRecovery = "none",
+    ) -> None:
+        self._fault = ControllerFault(
+            code=code,
+            message=message,
+            unknown_outcome=True,
+            recovery=recovery,
         )
-        self._fault = ControllerFault(code=code, message=message, unknown_outcome=True)
+        _LOG.warning(
+            "Keyboard sync quarantined [%s, recovery=%s]: %s", code, recovery, message
+        )
         self._idle_event.clear()
         if self._state is not KeyboardSyncState.QUARANTINED:
             self._transition_unlocked(KeyboardSyncState.QUARANTINED)
@@ -2458,6 +2747,7 @@ class KeyboardSyncController:
             raise KeyboardSyncError(
                 f"invalid keyboard-sync transition: {self._state.value} -> {new_state.value}"
             )
+        _LOG.info("Keyboard sync %s -> %s", self._state.value, new_state.value)
         self._state = new_state
 
     def _reset_session_unlocked(self) -> None:
@@ -2476,6 +2766,7 @@ class KeyboardSyncController:
         self._stop_attempted = False
         self._stop_error = None
         self._fault = None
+        self._health_misses = 0
 
 
 __all__ = [
@@ -2497,6 +2788,7 @@ __all__ = [
     "KeyboardSyncController",
     "KeyboardSyncError",
     "KeyboardSyncState",
+    "ProbeUnavailableError",
     "ProtocolValidationError",
     "ReadOnlySnapshotProvider",
     "ReadOnlySystemSnapshot",
