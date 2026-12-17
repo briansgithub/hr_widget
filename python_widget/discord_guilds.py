@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -45,12 +47,21 @@ def is_valid_guild_id(guild_id) -> bool:
 class DiscordGuildSettings:
     """Thread-safe store for enabled Discord guild IDs and discovered server names."""
 
-    def __init__(self, path: Path | str = DEFAULT_GUILD_SETTINGS_PATH):
+    def __init__(
+        self,
+        path: Path | str = DEFAULT_GUILD_SETTINGS_PATH,
+        *,
+        device_name: str | None = None,
+    ):
         self.path = Path(path)
+        self.meta_path = self.path.with_suffix(".meta.json")
+        self._default_source = (device_name or socket.gethostname() or "desktop").strip() or "desktop"
         self._lock = threading.RLock()
         self._configured = False
         self._enabled_ids: set[str] = set()
         self._known_guilds: dict[str, str] = {}
+        self._revision: int = 0
+        self._source: str = ""
         self.load()
 
     @property
@@ -63,11 +74,71 @@ class DiscordGuildSettings:
         with self._lock:
             return frozenset(self._enabled_ids)
 
+    @property
+    def revision(self) -> int:
+        with self._lock:
+            return self._revision
+
+    @property
+    def source(self) -> str:
+        with self._lock:
+            return self._source
+
+    def _atomic_write_text(self, target: Path, payload: str) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=str(target.parent),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def _load_meta_locked(self) -> tuple[int, str] | None:
+        if not self.meta_path.is_file():
+            return None
+        try:
+            raw = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(raw, dict):
+            return None
+        rev = raw.get("revision")
+        src = raw.get("source")
+        if type(rev) is int and rev >= 0 and isinstance(src, str):
+            return (rev, src)
+        return None
+
+    def _save_meta_locked(self) -> None:
+        payload = json.dumps(
+            {"revision": self._revision, "source": self._source},
+            indent=2,
+        ) + "\n"
+        try:
+            self._atomic_write_text(self.meta_path, payload)
+        except Exception as exc:
+            print(f"[discord guilds] Failed to write {self.meta_path.name}: {exc}")
+
+    def _bump_revision_locked(self) -> None:
+        now_ms = int(time.time() * 1000)
+        self._revision = max(now_ms, self._revision + 1)
+        self._source = self._default_source
+
     def load(self) -> None:
         with self._lock:
             if not self.path.is_file():
                 self._configured = False
                 self._enabled_ids = set()
+                self._revision = 0
+                self._source = ""
                 return
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
@@ -75,6 +146,8 @@ class DiscordGuildSettings:
                 print(f"[discord guilds] Failed to read {self.path.name}: {exc}")
                 self._configured = False
                 self._enabled_ids = set()
+                self._revision = 0
+                self._source = ""
                 return
 
             if not isinstance(raw, list):
@@ -84,6 +157,8 @@ class DiscordGuildSettings:
                 )
                 self._configured = False
                 self._enabled_ids = set()
+                self._revision = 0
+                self._source = ""
                 return
 
             self._enabled_ids = {
@@ -92,26 +167,62 @@ class DiscordGuildSettings:
                 if (normalized := _normalize_guild_id(item))
             }
             self._configured = True
+            meta = self._load_meta_locked()
+            if meta is not None:
+                self._revision, self._source = meta
+            else:
+                try:
+                    mtime_ms = int(self.path.stat().st_mtime * 1000)
+                except OSError:
+                    mtime_ms = 1
+                self._revision = max(1, mtime_ms)
+                self._source = self._default_source
 
     def save(self) -> None:
         with self._lock:
             payload = json.dumps(sorted(self._enabled_ids), indent=2) + "\n"
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=f".{self.path.name}.",
-                suffix=".tmp",
-                dir=str(self.path.parent),
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(payload)
-                os.replace(tmp_name, self.path)
-            except Exception:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
+            self._atomic_write_text(self.path, payload)
+            self._save_meta_locked()
+
+    def sync_snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "configured": self._configured,
+                "enabled_ids": sorted(self._enabled_ids),
+                "revision": self._revision,
+                "source": self._source,
+            }
+
+    def apply_remote_sync(
+        self,
+        configured: bool,
+        enabled_ids: Iterable[str],
+        revision: int,
+        source: str,
+    ) -> bool:
+        """Apply a newer guild setting received from a linked peer.
+
+        Returns ``True`` when the incoming version supersedes local state.
+        """
+        if type(revision) is not int or revision < 0 or not isinstance(source, str):
+            return False
+        normalized_ids = {
+            normalized
+            for item in enabled_ids
+            if isinstance(item, str) and (normalized := _normalize_guild_id(item))
+        }
+        with self._lock:
+            if (revision, source) <= (self._revision, self._source):
+                return False
+            self._configured = bool(configured)
+            self._enabled_ids = normalized_ids if self._configured else set()
+            self._revision = revision
+            self._source = source
+            if self._configured:
+                self.save()
+            else:
+                self._save_meta_locked()
+            return True
 
     def is_enabled(self, guild_id) -> bool:
         gid = _normalize_guild_id(guild_id)
@@ -164,6 +275,7 @@ class DiscordGuildSettings:
                 self._enabled_ids.add(gid)
             else:
                 self._enabled_ids.discard(gid)
+            self._bump_revision_locked()
             self.save()
             return enabled_bool
 
@@ -184,6 +296,7 @@ class DiscordGuildSettings:
                 self._enabled_ids.update(target_ids)
             else:
                 self._enabled_ids.difference_update(target_ids)
+            self._bump_revision_locked()
             self.save()
 
     def remove_saved_id(self, guild_id) -> None:
@@ -193,6 +306,7 @@ class DiscordGuildSettings:
                 self._enabled_ids = set(self._known_guilds.keys())
                 self._configured = True
             self._enabled_ids.discard(gid)
+            self._bump_revision_locked()
             self.save()
 
     def list_entries(self) -> list[DiscordGuildEntry]:

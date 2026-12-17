@@ -187,6 +187,10 @@ class HeartRateService : Service() {
     private var heartbeatRunnable: Runnable? = null
     private var lastSentBpm = -1
     private var guilds = mutableMapOf<String, GuildInfo>()
+    private var guildsConfigured = false
+    private var enabledGuildIds = mutableSetOf<String>()
+    private var guildsRevision = 0L
+    private var guildsSource = ""
     private val discordHandler = Handler(Looper.getMainLooper())
 
     private val pulseClock = MonotonicPulseClock()
@@ -331,11 +335,17 @@ class HeartRateService : Service() {
                 toggleDiscord(enabled, fromPeer = true)
                 uiCallbacks.forEach { it.onDiscordStatusUpdate(if (enabled) "Enabled" else "Offline") }
             },
+            onDiscordGuildsChange = { configured, enabledIds, revision, source ->
+                applyRemoteGuildSettings(configured, enabledIds, revision, source)
+            },
             onRemoteBpm = { bpm: Int, phase: Float? ->
                 lastBpmTimestamp = System.currentTimeMillis()
                 updateBpm(bpm, phase)
             }
-        ).also { it.start() }
+        ).also {
+            it.seedDiscordGuilds(guildsConfigured, enabledGuildIds, guildsRevision, guildsSource)
+            it.start()
+        }
 
         handler.post(phaseRunnable)
     }
@@ -867,14 +877,57 @@ class HeartRateService : Service() {
     }
 
     fun toggleGuild(guildId: String, enabled: Boolean) {
-        guilds[guildId]?.let {
-            it.isEnabled = enabled
-            saveGuildSettings()
-            // Same host/mirror rule as sendPresenceUpdate(): a MIRROR never
-            // writes to the shared Discord nickname, even for a manual toggle.
-            if (isDiscordEnabled && discordSocket != null && syncRole != SyncLinkManager.ROLE_MIRROR) {
-                updateNicknameForGuild(it, currentBpm)
+        val guild = guilds[guildId] ?: return
+        if (!guildsConfigured) {
+            enabledGuildIds = guilds.values.filter { it.isEnabled }.map { it.id }.toMutableSet()
+            guildsConfigured = true
+        }
+        guild.isEnabled = enabled
+        if (enabled) {
+            enabledGuildIds.add(guildId)
+        } else {
+            enabledGuildIds.remove(guildId)
+        }
+        val synced = syncLink?.setDiscordGuilds(guildsConfigured, enabledGuildIds)
+        if (synced != null) {
+            guildsRevision = synced.revision
+            guildsSource = synced.source
+        } else {
+            guildsRevision = maxOf(System.currentTimeMillis(), guildsRevision + 1L)
+            guildsSource = Build.MODEL ?: "Phone"
+        }
+        saveGuildSettings()
+        // Same host/mirror rule as sendPresenceUpdate(): a MIRROR never
+        // writes to the shared Discord nickname, even for a manual toggle.
+        if (isDiscordEnabled && discordSocket != null && syncRole != SyncLinkManager.ROLE_MIRROR) {
+            updateNicknameForGuild(guild, currentBpm)
+        }
+    }
+
+    private fun applyRemoteGuildSettings(
+        configured: Boolean,
+        remoteEnabledIds: Set<String>,
+        revision: Long,
+        source: String
+    ) {
+        guildsConfigured = configured
+        enabledGuildIds = if (configured) remoteEnabledIds.toMutableSet() else mutableSetOf()
+        guildsRevision = revision
+        guildsSource = source
+        saveGuildSettings()
+
+        val canWriteDiscord =
+            isDiscordEnabled && discordSocket != null && syncRole != SyncLinkManager.ROLE_MIRROR
+        guilds.values.forEach { guild ->
+            val targetEnabled = if (!configured) true else enabledGuildIds.contains(guild.id)
+            val changed = guild.isEnabled != targetEnabled
+            guild.isEnabled = targetEnabled
+            if (changed && canWriteDiscord) {
+                updateNicknameForGuild(guild, currentBpm)
             }
+        }
+        handler.post {
+            uiCallbacks.forEach { it.onGuildsUpdated(guilds.values.toList()) }
         }
     }
 
@@ -921,15 +974,37 @@ class HeartRateService : Service() {
 
     private fun saveGuildSettings() {
         val prefs = getSharedPreferences("hr_bot_prefs", MODE_PRIVATE)
-        val enabledSet = guilds.values.filter { it.isEnabled }.map { it.id }.toSet()
-        prefs.edit().putStringSet("enabled_guilds", enabledSet).apply()
+        val editor = prefs.edit()
+            .putLong("enabled_guilds_revision", guildsRevision)
+            .putString("enabled_guilds_source", guildsSource)
+        if (guildsConfigured) {
+            editor.putStringSet("enabled_guilds", HashSet(enabledGuildIds))
+        } else {
+            editor.remove("enabled_guilds")
+        }
+        editor.apply()
     }
 
     private fun loadGuildSettings() {
         val prefs = getSharedPreferences("hr_bot_prefs", MODE_PRIVATE)
-        val enabledSet = prefs.getStringSet("enabled_guilds", null) ?: return
+        val enabledSet = prefs.getStringSet("enabled_guilds", null)
+        if (enabledSet == null) {
+            guildsConfigured = false
+            enabledGuildIds.clear()
+            guildsRevision = prefs.getLong("enabled_guilds_revision", 0L)
+            guildsSource = prefs.getString("enabled_guilds_source", "") ?: ""
+            return
+        }
+        guildsConfigured = true
+        enabledGuildIds = enabledSet
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toMutableSet()
+        guildsRevision = prefs.getLong("enabled_guilds_revision", 1L).coerceAtLeast(1L)
+        guildsSource = prefs.getString("enabled_guilds_source", Build.MODEL ?: "Phone")
+            ?: (Build.MODEL ?: "Phone")
         guilds.values.forEach {
-            it.isEnabled = enabledSet.contains(it.id)
+            it.isEnabled = enabledGuildIds.contains(it.id)
         }
     }
 

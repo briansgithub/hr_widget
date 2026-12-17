@@ -15,6 +15,7 @@ import okhttp3.WebSocketListener
 import org.java_websocket.WebSocket as JWebSocket
 import org.java_websocket.handshake.ClientHandshake
 import org.java_websocket.server.WebSocketServer
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetSocketAddress
 import java.util.concurrent.TimeUnit
@@ -37,7 +38,13 @@ class SyncLinkManager(
     private val onRoleChange: (role: String, peerName: String?) -> Unit,
     private val onStatus: (text: String) -> Unit,
     private val onRemoteBpm: (bpm: Int, phase: Float?) -> Unit,
-    private val onDiscordChange: (Boolean) -> Unit = {}
+    private val onDiscordChange: (Boolean) -> Unit = {},
+    private val onDiscordGuildsChange: (
+        configured: Boolean,
+        enabledIds: Set<String>,
+        revision: Long,
+        source: String
+    ) -> Unit = { _, _, _, _ -> }
 ) {
     companion object {
         private const val TAG = "SyncLink"
@@ -119,6 +126,72 @@ class SyncLinkManager(
             discordEnabled = setting.getBoolean("enabled")
             onDiscordChange(discordEnabled)
         }
+    }
+
+    private val discordGuildSync = DiscordGuildSyncState()
+
+    private fun discordGuildsSetting(): JSONObject {
+        val snap = discordGuildSync.snapshot()
+        return JSONObject().apply {
+            put("configured", snap.configured)
+            put("enabled_ids", JSONArray(snap.enabledIds))
+            put("revision", snap.revision)
+            put("source", snap.source)
+        }
+    }
+
+    fun seedDiscordGuilds(
+        configured: Boolean,
+        enabledIds: Set<String>,
+        revision: Long,
+        source: String
+    ) {
+        discordGuildSync.seed(configured, enabledIds, revision, source)
+    }
+
+    fun setDiscordGuilds(
+        configured: Boolean,
+        enabledIds: Set<String>,
+        revision: Long? = null,
+        source: String? = null
+    ): DiscordGuildSyncState.Snapshot {
+        val snap = discordGuildSync.updateLocal(
+            configured = configured,
+            enabledIds = enabledIds,
+            deviceName = deviceName,
+            explicitRevision = revision,
+            explicitSource = source
+        )
+        if (authenticated) {
+            sendJson(discordGuildsSetting().put("type", "discord_guilds_setting"))
+        }
+        return snap
+    }
+
+    private fun receiveDiscordGuildsSetting(setting: JSONObject?) {
+        if (setting == null) return
+        val configured = setting.opt("configured") as? Boolean ?: return
+        val rawIds = setting.opt("enabled_ids") as? JSONArray ?: return
+        val rawRevision = setting.opt("revision")
+        if (rawRevision is Boolean || rawRevision !is Number) return
+        val revisionDouble = rawRevision.toDouble()
+        if (revisionDouble < 0.0 || revisionDouble % 1.0 != 0.0) return
+        val revision = rawRevision.toLong()
+        val source = setting.opt("source") as? String ?: return
+
+        val parsedIds = ArrayList<String>(rawIds.length())
+        for (i in 0 until rawIds.length()) {
+            val item = rawIds.opt(i) as? String ?: return
+            parsedIds.add(item)
+        }
+
+        val accepted = discordGuildSync.receiveRemote(configured, parsedIds, revision, source) ?: return
+        onDiscordGuildsChange(
+            accepted.configured,
+            accepted.enabledIds.toSet(),
+            accepted.revision,
+            accepted.source
+        )
     }
 
     private var server: HrSyncServer? = null
@@ -436,6 +509,7 @@ class SyncLinkManager(
     private fun helloMessage() = JSONObject().apply {
         put("type", "hello")
         put("discord_setting", discordSetting())
+        put("discord_guilds_setting", discordGuildsSetting())
         put("device", deviceName)
         put("fitbit_connected", fitbitConnected)
         put("connected_since", connectedSince ?: JSONObject.NULL)
@@ -480,9 +554,13 @@ class SyncLinkManager(
                 setReconnectEnabled(true)
                 finishDiscovery()
                 negotiateRole(msg)
-                handler.post { receiveDiscordSetting(msg.optJSONObject("discord_setting")) }
+                handler.post {
+                    receiveDiscordSetting(msg.optJSONObject("discord_setting"))
+                    receiveDiscordGuildsSetting(msg.optJSONObject("discord_guilds_setting"))
+                }
             }
             "discord_setting" -> receiveDiscordSetting(msg)
+            "discord_guilds_setting" -> receiveDiscordGuildsSetting(msg)
             "status" -> negotiateRole(msg)
             "ping" -> sendJson(JSONObject().apply { put("type", "pong") })
             "pong" -> { /* Link is alive */ }

@@ -106,6 +106,38 @@ class DiscordGuildSettingsTests(unittest.TestCase):
         self.assertFalse(is_valid_guild_id("12345"))
         self.assertFalse(is_valid_guild_id(""))
 
+    def test_revision_metadata_persists_and_remote_sync_respects_lww(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "guild_settings.json"
+            path.write_text('["1019421805406081055"]', encoding="utf-8")
+
+            settings = DiscordGuildSettings(path, device_name="pc")
+            self.assertGreaterEqual(settings.revision, 1)
+            self.assertEqual(settings.source, "pc")
+
+            # Older remote update is ignored.
+            self.assertFalse(settings.apply_remote_sync(True, [], 0, "phone"))
+            self.assertEqual(set(settings.enabled_ids), {"1019421805406081055"})
+
+            # Newer remote update supersedes and persists both files.
+            newer_rev = settings.revision + 500
+            self.assertTrue(
+                settings.apply_remote_sync(
+                    True,
+                    ["2029421805406081056"],
+                    newer_rev,
+                    "Pixel 7a",
+                )
+            )
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8")),
+                ["2029421805406081056"],
+            )
+            reloaded = DiscordGuildSettings(path, device_name="pc")
+            self.assertEqual(reloaded.revision, newer_rev)
+            self.assertEqual(reloaded.source, "Pixel 7a")
+            self.assertEqual(set(reloaded.enabled_ids), {"2029421805406081056"})
+
 
 class HeartRateBotGuildFilteringTests(unittest.IsolatedAsyncioTestCase):
     def _make_bot(self, settings, guilds):
@@ -246,6 +278,40 @@ class WidgetDefaultsAndMenuIntegrationTests(unittest.TestCase):
                     json.loads(path.read_text(encoding="utf-8")),
                     ["1019421805406081055", "2029421805406081056"],
                 )
+
+                # Remote sync updates settings and UI without echoing back to peer.
+                sent_to_peer = []
+                fake_link = SimpleNamespace(
+                    role=hr_widget.ROLE_HOST,
+                    set_discord_guilds=lambda *args: sent_to_peer.append(args),
+                )
+                fake_loop = SimpleNamespace(
+                    is_running=lambda: True,
+                    call_soon_threadsafe=lambda fn, *args: fn(*args),
+                )
+                with (
+                    patch.object(hr_widget, "sync_link_ref", fake_link),
+                    patch.object(hr_widget, "_loop_ref", fake_loop),
+                    patch.object(hr_widget, "_bot_ref", None),
+                ):
+                    remote_rev = settings.revision + 100
+                    widget.apply_remote_discord_guilds(
+                        True,
+                        ["2029421805406081056"],
+                        remote_rev,
+                        "Pixel 7a",
+                    )
+                    self.assertEqual(sent_to_peer, [])
+                    self.assertEqual(widget.discord_servers_button.cget("text"), "Discord servers (1/2)…")
+
+                    # Local edit pushes the new revision to the linked peer.
+                    widget._set_discord_guild_enabled("1019421805406081055", True)
+                    self.assertEqual(len(sent_to_peer), 1)
+                    self.assertEqual(sent_to_peer[0][0], True)
+                    self.assertEqual(
+                        sent_to_peer[0][1],
+                        ["1019421805406081055", "2029421805406081056"],
+                    )
             finally:
                 root.destroy()
 

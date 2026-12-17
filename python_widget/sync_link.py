@@ -88,7 +88,8 @@ class SyncLink:
     """
 
     def __init__(self, device_name, token, port=DEFAULT_PORT,
-                 on_role_change=None, on_remote_bpm=None, on_status=None, on_discord_change=None):
+                 on_role_change=None, on_remote_bpm=None, on_status=None,
+                 on_discord_change=None, on_discord_guilds_change=None):
         self.device_name = device_name
         self.token = token
         self.port = port
@@ -102,6 +103,14 @@ class SyncLink:
         self.on_discord_change = on_discord_change or (lambda enabled: None)
         self.discord_enabled = False
         self.discord_revision = (0, "")
+
+        # on_discord_guilds_change(configured, enabled_ids, revision, source)
+        self.on_discord_guilds_change = on_discord_guilds_change or (
+            lambda configured, enabled_ids, revision, source: None
+        )
+        self.discord_guilds_configured = False
+        self.discord_guilds_enabled_ids = []
+        self.discord_guilds_revision = (0, "")
 
         self.role = ROLE_UNLINKED
         self.peer_name = None
@@ -143,6 +152,76 @@ class SyncLink:
             self.discord_revision = (revision, source)
             self.discord_enabled = setting["enabled"]
             self.on_discord_change(self.discord_enabled)
+
+    @staticmethod
+    def _normalize_guild_ids(enabled_ids):
+        if not isinstance(enabled_ids, (list, tuple, set, frozenset)):
+            return None
+        cleaned = set()
+        for item in enabled_ids:
+            if not isinstance(item, str):
+                return None
+            stripped = item.strip()
+            if stripped:
+                cleaned.add(stripped)
+        return sorted(cleaned)
+
+    def discord_guilds_setting(self):
+        return {
+            "configured": self.discord_guilds_configured,
+            "enabled_ids": list(self.discord_guilds_enabled_ids),
+            "revision": self.discord_guilds_revision[0],
+            "source": self.discord_guilds_revision[1],
+        }
+
+    def seed_discord_guilds(self, configured, enabled_ids, revision=0, source=""):
+        """Load persisted guild state before connecting without emitting a wire update."""
+        normalized = self._normalize_guild_ids(enabled_ids)
+        if normalized is None or not isinstance(configured, bool):
+            return
+        if type(revision) is not int or revision < 0 or not isinstance(source, str):
+            return
+        self.discord_guilds_configured = configured
+        self.discord_guilds_enabled_ids = normalized if configured else []
+        self.discord_guilds_revision = (revision, source)
+
+    def set_discord_guilds(self, configured, enabled_ids, revision=None, source=None):
+        normalized = self._normalize_guild_ids(enabled_ids)
+        if normalized is None:
+            return
+        self.discord_guilds_configured = bool(configured)
+        self.discord_guilds_enabled_ids = normalized if self.discord_guilds_configured else []
+        if type(revision) is int and revision >= 0 and isinstance(source, str) and (revision, source) > self.discord_guilds_revision:
+            self.discord_guilds_revision = (revision, source)
+        else:
+            self.discord_guilds_revision = (
+                max(int(time.time() * 1000), self.discord_guilds_revision[0] + 1),
+                self.device_name,
+            )
+        if self._ws is not None:
+            asyncio.ensure_future(
+                self._send(self._ws, {"type": "discord_guilds_setting", **self.discord_guilds_setting()})
+            )
+
+    def receive_discord_guilds_setting(self, setting):
+        if not isinstance(setting, dict) or not isinstance(setting.get("configured"), bool):
+            return
+        normalized = self._normalize_guild_ids(setting.get("enabled_ids"))
+        if normalized is None:
+            return
+        revision, source = setting.get("revision"), setting.get("source")
+        if type(revision) is not int or revision < 0 or not isinstance(source, str):
+            return
+        if (revision, source) > self.discord_guilds_revision:
+            self.discord_guilds_revision = (revision, source)
+            self.discord_guilds_configured = setting["configured"]
+            self.discord_guilds_enabled_ids = normalized if self.discord_guilds_configured else []
+            self.on_discord_guilds_change(
+                self.discord_guilds_configured,
+                list(self.discord_guilds_enabled_ids),
+                revision,
+                source,
+            )
 
     # --- lifecycle -----------------------------------------------------
 
@@ -314,6 +393,7 @@ class SyncLink:
             await self._send(ws, {
                 "type": "hello",
                 "discord_setting": self.discord_setting(),
+                "discord_guilds_setting": self.discord_guilds_setting(),
                 "device": self.device_name,
                 "fitbit_connected": self._fitbit_connected,
                 "connected_since": self._connected_since,
@@ -337,6 +417,7 @@ class SyncLink:
         self.peer_name = remote.get("device", "peer")
         self._negotiate_role(remote)
         self.receive_discord_setting(remote.get("discord_setting"))
+        self.receive_discord_guilds_setting(remote.get("discord_guilds_setting"))
 
         # Listen for further messages (hr/status/bye) for the life of the link.
         asyncio.ensure_future(self._recv_loop(ws))
@@ -417,6 +498,8 @@ class SyncLink:
                 mtype = msg.get("type")
                 if mtype == "discord_setting":
                     self.receive_discord_setting(msg)
+                elif mtype == "discord_guilds_setting":
+                    self.receive_discord_guilds_setting(msg)
                 elif mtype == "hr" and self.role == ROLE_MIRROR:
                     _dbg(f"_recv_loop: got relayed bpm={msg.get('bpm', 0)} phase={msg.get('phase')}")
                     self.last_bpm_received_at = time.time()

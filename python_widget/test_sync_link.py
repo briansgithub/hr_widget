@@ -131,5 +131,75 @@ class DiscordSettingTests(unittest.TestCase):
         self.assertFalse(peer.discord_enabled)
 
 
+class DiscordGuildsSettingTests(unittest.TestCase):
+    def test_both_directions_and_stale_reconnect_state(self):
+        changes = []
+        pc = SyncLink("pc", "token")
+        phone = SyncLink(
+            "phone",
+            "token",
+            on_discord_guilds_change=lambda c, ids, rev, src: changes.append((c, ids)),
+        )
+        pc.set_discord_guilds(True, ["1019421805406081055"])
+        phone.receive_discord_guilds_setting(pc.discord_guilds_setting())
+        self.assertEqual(changes, [(True, ["1019421805406081055"])])
+
+        old = pc.discord_guilds_setting()
+        phone.set_discord_guilds(True, [])
+        pc.receive_discord_guilds_setting(phone.discord_guilds_setting())
+        self.assertTrue(pc.discord_guilds_configured)
+        self.assertEqual(pc.discord_guilds_enabled_ids, [])
+
+        # Stale state from before phone's edit is ignored with no callback.
+        phone.receive_discord_guilds_setting(old)
+        self.assertEqual(phone.discord_guilds_enabled_ids, [])
+        self.assertEqual(changes, [(True, ["1019421805406081055"])])
+
+    def test_seeded_configured_peer_propagates_to_unconfigured_peer(self):
+        changes = []
+        pc = SyncLink("pc", "token")
+        pc.seed_discord_guilds(True, ["1019421805406081055"], revision=1000, source="pc")
+        phone = SyncLink(
+            "phone",
+            "token",
+            on_discord_guilds_change=lambda c, ids, rev, src: changes.append((c, ids, rev, src)),
+        )
+
+        # Unconfigured peer (revision 0) does not overwrite configured peer.
+        pc.receive_discord_guilds_setting(phone.discord_guilds_setting())
+        self.assertEqual(pc.discord_guilds_enabled_ids, ["1019421805406081055"])
+
+        # Configured peer overwrites unconfigured peer.
+        phone.receive_discord_guilds_setting(pc.discord_guilds_setting())
+        self.assertEqual(changes, [(True, ["1019421805406081055"], 1000, "pc")])
+
+    def test_equal_timestamp_has_deterministic_tiebreak(self):
+        pc = SyncLink("pc", "token")
+        phone = SyncLink("phone", "token")
+        a = {"configured": True, "enabled_ids": ["111"], "revision": 10, "source": "pc"}
+        b = {"configured": True, "enabled_ids": ["222"], "revision": 10, "source": "phone"}
+        for peer, order in ((pc, (a, b)), (phone, (b, a))):
+            for update in order:
+                peer.receive_discord_guilds_setting(update)
+        self.assertEqual(pc.discord_guilds_setting(), phone.discord_guilds_setting())
+        self.assertEqual(pc.discord_guilds_enabled_ids, ["222"])
+
+    def test_invalid_guild_settings_are_ignored(self):
+        peer = SyncLink("pc", "token")
+        invalid_payloads = (
+            None,
+            {},
+            {"configured": "true", "enabled_ids": [], "revision": 1, "source": "phone"},
+            {"configured": True, "enabled_ids": [123], "revision": 1, "source": "phone"},
+            {"configured": True, "enabled_ids": [], "revision": True, "source": "phone"},
+            {"configured": True, "enabled_ids": [], "revision": -1, "source": "phone"},
+            {"configured": True, "enabled_ids": [], "revision": 1, "source": 42},
+        )
+        for setting in invalid_payloads:
+            peer.receive_discord_guilds_setting(setting)
+        self.assertFalse(peer.discord_guilds_configured)
+        self.assertEqual(peer.discord_guilds_enabled_ids, [])
+
+
 if __name__ == "__main__":
     unittest.main()

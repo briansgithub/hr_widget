@@ -1777,11 +1777,49 @@ class HeartRateWidget:
             guild_settings.update_known_guilds(guilds, replace=True)
         self._refresh_discord_servers_ui()
 
+    def _sync_discord_guilds_to_peer(self):
+        guild_settings = getattr(self, "guild_settings", None)
+        if guild_settings is None or getattr(self, "_syncing_discord_guilds", False):
+            return
+        if sync_link_ref and _loop_ref and _loop_ref.is_running():
+            snap = guild_settings.sync_snapshot()
+            _loop_ref.call_soon_threadsafe(
+                sync_link_ref.set_discord_guilds,
+                snap["configured"],
+                snap["enabled_ids"],
+                snap["revision"],
+                snap["source"],
+            )
+
+    def apply_remote_discord_guilds(self, configured, enabled_ids, revision, source):
+        guild_settings = getattr(self, "guild_settings", None)
+        if guild_settings is None:
+            return
+        self._syncing_discord_guilds = True
+        try:
+            changed = guild_settings.apply_remote_sync(
+                configured,
+                enabled_ids,
+                revision,
+                source,
+            )
+        finally:
+            self._syncing_discord_guilds = False
+        if not changed:
+            return
+        self._refresh_discord_servers_ui()
+        if _bot_ref and not _bot_ref.is_closed() and _loop_ref and _loop_ref.is_running():
+            asyncio.run_coroutine_threadsafe(
+                _bot_ref.sync_all_guild_nicknames(force=True),
+                _loop_ref,
+            )
+
     def _set_discord_guild_enabled(self, guild_id, enabled):
         guild_settings = getattr(self, "guild_settings", None)
         if guild_settings is None:
             return
         guild_settings.set_enabled(guild_id, enabled)
+        self._sync_discord_guilds_to_peer()
         self._refresh_discord_servers_ui()
         if _bot_ref and not _bot_ref.is_closed() and _loop_ref and _loop_ref.is_running():
             asyncio.run_coroutine_threadsafe(_bot_ref.sync_guild_nickname(guild_id), _loop_ref)
@@ -1791,6 +1829,7 @@ class HeartRateWidget:
         if guild_settings is None:
             return
         guild_settings.set_all(enabled)
+        self._sync_discord_guilds_to_peer()
         self._refresh_discord_servers_ui()
         if _bot_ref and not _bot_ref.is_closed() and _loop_ref and _loop_ref.is_running():
             asyncio.run_coroutine_threadsafe(_bot_ref.sync_all_guild_nicknames(force=True), _loop_ref)
@@ -1800,6 +1839,7 @@ class HeartRateWidget:
         if guild_settings is None:
             return
         guild_settings.remove_saved_id(guild_id)
+        self._sync_discord_guilds_to_peer()
         self._refresh_discord_servers_ui()
 
     def _refresh_discord_guilds_async(self, *, notify_dialog=True):
@@ -3498,6 +3538,21 @@ def _on_sync_discord(enabled):
             app._syncing_discord = False
     app.root.after(0, apply)
 
+def _on_sync_discord_guilds(configured, enabled_ids, revision, source):
+    if _shutdown_initiated:
+        return
+    widget = globals().get("app")
+    if widget is None or not hasattr(widget, "apply_remote_discord_guilds"):
+        return
+    widget.root.after(
+        0,
+        widget.apply_remote_discord_guilds,
+        configured,
+        enabled_ids,
+        revision,
+        source,
+    )
+
 def _on_sync_status(text):
     if _shutdown_initiated:
         return
@@ -3520,7 +3575,16 @@ async def main_async(app):
         on_status=_on_sync_status,
         on_remote_bpm=_on_sync_remote_bpm,
         on_discord_change=_on_sync_discord,
+        on_discord_guilds_change=_on_sync_discord_guilds,
     )
+    if hasattr(app, "guild_settings") and hasattr(sync_link_ref, "seed_discord_guilds"):
+        snap = app.guild_settings.sync_snapshot()
+        sync_link_ref.seed_discord_guilds(
+            snap["configured"],
+            snap["enabled_ids"],
+            snap["revision"],
+            snap["source"],
+        )
     try:
         await asyncio.wait_for(sync_link_ref.start(), timeout=5.0)
     except asyncio.TimeoutError:
