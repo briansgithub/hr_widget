@@ -105,16 +105,22 @@ def _make_hover_widget():
         setattr(widget, item_name, item_name)
 
     control_names = (
+        "pin_controls_button",
+        "hide_controls_button",
         "checkbox",
         "heartbeat_sound_checkbox",
+        "heartbeat_sound_preset_label",
+        "heartbeat_sound_preset_dropdown",
         "topmost_checkbox",
         "screen_off_checkbox",
         "hibernate_checkbox",
         "threshold_checkbox",
         "discord_checkbox",
+        "discord_servers_button",
         "sync_link_checkbox",
         "pair_code_button",
         "keyboard_sync_checkbox",
+        "keyboard_sync_status_label",
         "min_brightness_scale",
         "max_brightness_scale",
         "heartbeat_volume_scale",
@@ -182,10 +188,30 @@ class HoverControlLayoutTests(unittest.TestCase):
             self.assertEqual(len(control.place_calls), 1)
 
         card_coords = widget.canvas.coords_by_item[widget._bg_rect]
-        self.assertEqual((min(card_coords[0::2]), max(card_coords[0::2])), (8, 642))
-        self.assertEqual((min(card_coords[1::2]), max(card_coords[1::2])), (8, 392))
+        self.assertEqual(
+            (min(card_coords[0::2]), max(card_coords[0::2])),
+            (8, HeartRateWidget.CONTROL_MIN_WIDTH - 8),
+        )
+        self.assertEqual(
+            (min(card_coords[1::2]), max(card_coords[1::2])),
+            (8, HeartRateWidget.CONTROL_MIN_HEIGHT - 8),
+        )
         self.assertEqual(widget.canvas.item_options["hover_decor"]["state"], "normal")
         self.assertEqual(widget.canvas.config_calls[-1], {"cursor": "fleur"})
+
+        # Verify every placed control stays inside the outer card and none overlap.
+        boxes = []
+        for _ctrl, opts in widget._current_hover_placements:
+            x1, y1 = opts["x"], opts["y"]
+            x2, y2 = x1 + opts["width"], y1 + opts["height"]
+            self.assertGreaterEqual(x1, 8)
+            self.assertGreaterEqual(y1, 8)
+            self.assertLessEqual(x2, HeartRateWidget.CONTROL_MIN_WIDTH - 8)
+            self.assertLessEqual(y2, HeartRateWidget.CONTROL_MIN_HEIGHT - 8)
+            for ox1, oy1, ox2, oy2 in boxes:
+                overlaps = not (x2 <= ox1 or ox2 <= x1 or y2 <= oy1 or oy2 <= y1)
+                self.assertFalse(overlaps, f"Controls overlap: {(x1, y1, x2, y2)} vs {(ox1, oy1, ox2, oy2)}")
+            boxes.append((x1, y1, x2, y2))
 
     def test_hide_forgets_every_control_and_restores_transparent_cursor(self):
         widget, controls = _make_hover_widget()
@@ -208,9 +234,9 @@ class HoverControlLayoutTests(unittest.TestCase):
         card_coords = widget.canvas.coords_by_item[widget._bg_rect]
         self.assertEqual((min(card_coords[0::2]), max(card_coords[0::2])), (8, 792))
         self.assertEqual((min(card_coords[1::2]), max(card_coords[1::2])), (8, 492))
-        self.assertEqual(widget.exit_button.place_calls[-1]["x"], 724)
-        self.assertEqual(widget.exit_button.place_calls[-1]["y"], 460)
-        self.assertEqual(widget.heartbeat_volume_scale.place_calls[-1]["y"], 399)
+        self.assertEqual(widget.exit_button.place_calls[-1]["x"], 714)
+        self.assertEqual(widget.exit_button.place_calls[-1]["y"], 456)
+        self.assertEqual(widget.heartbeat_volume_scale.place_calls[-1]["y"], 401)
         self.assertLess(
             widget.heartbeat_volume_scale.place_calls[-1]["y"]
             + widget.heartbeat_volume_scale.place_calls[-1]["height"],
@@ -224,6 +250,41 @@ class HoverControlLayoutTests(unittest.TestCase):
             widget.max_brightness_scale.place_calls[-1]["x"],
             widget.heartbeat_volume_scale.place_calls[-1]["x"],
         )
+
+    def test_pin_and_modal_hold_pause_auto_hide(self):
+        widget, _ = _make_hover_widget()
+        widget._show_controls()
+        widget.controls_pinned = True
+
+        widget._update_control_visibility(10.0, False)
+        widget._update_control_visibility(20.0, False)
+        self.assertTrue(widget.controls_visible)
+        self.assertIsNone(widget._cursor_left_time)
+
+        widget.controls_pinned = False
+        widget._popup_hold_count = 1
+        widget._update_control_visibility(30.0, False)
+        widget._update_control_visibility(40.0, False)
+        self.assertTrue(widget.controls_visible)
+
+        widget._popup_hold_count = 0
+        widget._update_control_visibility(50.0, False)
+        widget._update_control_visibility(51.0, False)
+        self.assertFalse(widget.controls_visible)
+
+    def test_double_click_on_idle_text_reveals_and_toggles_controls(self):
+        widget, _ = _make_hover_widget()
+        widget._idle_hover_items = ("bpm",)
+        widget.canvas.bounds_by_item = {"bpm": (300, 170, 400, 220)}
+
+        widget._on_canvas_double_click(SimpleNamespace(widget=widget.canvas, x=50, y=50))
+        self.assertFalse(widget.controls_visible)
+
+        widget._on_canvas_double_click(SimpleNamespace(widget=widget.canvas, x=350, y=195))
+        self.assertTrue(widget.controls_visible)
+
+        widget._on_canvas_double_click(SimpleNamespace(widget=widget.canvas, x=350, y=195))
+        self.assertFalse(widget.controls_visible)
 
     def test_visibility_transitions_at_configured_boundaries(self):
         widget, _ = _make_hover_widget()

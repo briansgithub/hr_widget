@@ -32,6 +32,13 @@ from tkinter import simpledialog, messagebox
 from sync_link import SyncLink, load_or_create_token, save_token, ROLE_HOST, ROLE_MIRROR, ROLE_UNLINKED
 from pulse_clock import BeatGate, PulseClock
 from keyboard_sync import ClevoIpcBackend, KeyboardSyncController, KeyboardSyncState, StaticColor
+from discord_guilds import (
+    DEFAULT_GUILD_SETTINGS_PATH,
+    DEFAULT_NICKNAME,
+    DiscordGuildSettings,
+    fetch_discord_guilds_rest,
+)
+from ui_components import DiscordServersDialog, ModernSlider
 
 # Load token from .env file
 load_dotenv()
@@ -111,18 +118,77 @@ def minimize_console():
 
 # --- DISCORD BOT CLASS ---
 class HeartRateBot(discord.Client):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, guild_settings=None, on_guilds_updated=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.current_bpm = 0
         self.last_sent_bpm = -1
+        self.guild_settings = guild_settings or DiscordGuildSettings()
+        self._on_guilds_updated = on_guilds_updated
+        self._last_sent_nick_by_guild = {}
 
     async def setup_hook(self):
         self.update_nickname.start()
 
+    def _notify_guilds_updated(self):
+        self.guild_settings.update_known_guilds(self.guilds, replace=True)
+        if self._on_guilds_updated is not None:
+            try:
+                self._on_guilds_updated(list(self.guilds))
+            except Exception as exc:
+                print(f"[discord guilds] UI notification failed: {exc}")
+
+    async def on_ready(self):
+        self._notify_guilds_updated()
+        await self.sync_all_guild_nicknames(force=True)
+
+    async def on_guild_join(self, guild):
+        self._notify_guilds_updated()
+        await self.sync_guild_nickname(guild.id)
+
+    async def on_guild_remove(self, guild):
+        self._last_sent_nick_by_guild.pop(str(guild.id), None)
+        self._notify_guilds_updated()
+
+    async def on_guild_update(self, _before, _after):
+        self._notify_guilds_updated()
+
+    async def _apply_guild_nickname(self, guild, *, force=False):
+        gid = str(guild.id)
+        desired = self.guild_settings.desired_nickname(gid, self.current_bpm)
+        if not force and self._last_sent_nick_by_guild.get(gid) == desired:
+            return
+        if not force and desired == DEFAULT_NICKNAME:
+            current_nick = getattr(getattr(guild, "me", None), "nick", None)
+            if current_nick in (None, DEFAULT_NICKNAME):
+                self._last_sent_nick_by_guild[gid] = desired
+                return
+        try:
+            await guild.me.edit(nick=desired)
+            self._last_sent_nick_by_guild[gid] = desired
+        except Exception as e:
+            print(f"Failed to update nickname in {guild.name}: {e}")
+
+    async def sync_all_guild_nicknames(self, *, force=False):
+        if sync_link_ref is not None and sync_link_ref.role == ROLE_MIRROR:
+            return
+        for guild in list(self.guilds):
+            await self._apply_guild_nickname(guild, force=force)
+        self.last_sent_bpm = self.current_bpm
+
+    async def sync_guild_nickname(self, guild_id):
+        if sync_link_ref is not None and sync_link_ref.role == ROLE_MIRROR:
+            return
+        gid = str(guild_id)
+        for guild in list(self.guilds):
+            if str(guild.id) == gid:
+                await self._apply_guild_nickname(guild, force=True)
+                break
+
     @tasks.loop(seconds=15)
     async def update_nickname(self):
         """Updates the bot's per-server nickname to the current BPM every 15
-        seconds (no status/activity text -- just the name).
+        seconds (no status/activity text -- just the name) only in servers
+        enabled in guild_settings.json; disabled servers remain BPMsworth.
 
         Skipped entirely while MIRRORing a peer's Fitbit over the sync link:
         both this widget and the phone app share one Discord bot token, and
@@ -135,19 +201,15 @@ class HeartRateBot(discord.Client):
         if sync_link_ref is not None and sync_link_ref.role == ROLE_MIRROR:
             return
         bpm = self.current_bpm
-        if bpm == self.last_sent_bpm:
+        force = self.last_sent_bpm == -1
+        if not force and bpm == self.last_sent_bpm:
             return
-        nickname = f"{bpm} BPM" if bpm > 0 else "BPMsworth"
-        for guild in self.guilds:
-            try:
-                await guild.me.edit(nick=nickname)
-            except Exception as e:
-                print(f"Failed to update nickname in {guild.name}: {e}")
-        self.last_sent_bpm = bpm
+        await self.sync_all_guild_nicknames(force=force)
 
     @update_nickname.before_loop
     async def before_update(self):
         await self.wait_until_ready()
+        self._notify_guilds_updated()
         try:
             await self.change_presence(status=discord.Status.online, activity=None)
         except Exception:
@@ -159,67 +221,101 @@ class ToolTip:
         self.text = text
         self.tipwindow = None
         self.id = None
-        self.widget.bind("<Enter>", self.enter)
-        self.widget.bind("<Leave>", self.leave)
-        self.widget.bind("<ButtonPress>", self.leave)
+        self.widget.bind("<Enter>", self.enter, add="+")
+        self.widget.bind("<Leave>", self.leave, add="+")
+        self.widget.bind("<ButtonPress>", self.leave, add="+")
 
     def enter(self, event=None):
         self.schedule()
-        
+
     def leave(self, event=None):
         self.unschedule()
         self.hidetip()
-        
+
     def schedule(self):
         self.unschedule()
-        self.id = self.widget.after(500, self.showtip)
-        
+        self.id = self.widget.after(450, self.showtip)
+
     def unschedule(self):
         id_ = self.id
         self.id = None
         if id_:
-            self.widget.after_cancel(id_)
-            
+            try:
+                self.widget.after_cancel(id_)
+            except Exception:
+                pass
+
     def showtip(self, event=None):
         if self.tipwindow or not self.text:
             return
-        x = self.widget.winfo_rootx() + 20
-        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 5
+        try:
+            x = self.widget.winfo_rootx() + 14
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        except Exception:
+            return
         self.tipwindow = tw = tk.Toplevel(self.widget)
         tw.wm_overrideredirect(True)
         tw.attributes("-topmost", True)
+        label = tk.Label(
+            tw,
+            text=self.text,
+            justify=tk.LEFT,
+            wraplength=260,
+            background="#15181E",
+            fg="#F3F6FA",
+            relief=tk.FLAT,
+            borderwidth=0,
+            font=("Segoe UI", 9, "normal"),
+            highlightbackground="#3A4254",
+            highlightthickness=1,
+        )
+        label.pack(ipadx=8, ipady=4)
+        tw.update_idletasks()
+        sw = tw.winfo_screenwidth()
+        sh = tw.winfo_screenheight()
+        tw_w = tw.winfo_reqwidth()
+        tw_h = tw.winfo_reqheight()
+        x = max(8, min(sw - tw_w - 8, x))
+        if y + tw_h > sh - 8:
+            y = max(8, self.widget.winfo_rooty() - tw_h - 6)
         tw.wm_geometry(f"+{x}+{y}")
-        label = tk.Label(tw, text=self.text, justify=tk.LEFT,
-                         background="#202225", fg="#F2F4F7", relief=tk.FLAT, borderwidth=0,
-                         font=("Segoe UI", 9, "normal"), highlightbackground="#3A3E44", highlightthickness=1)
-        label.pack(ipadx=6, ipady=3)
-        
+
     def hidetip(self):
         tw = self.tipwindow
         self.tipwindow = None
         if tw:
-            tw.destroy()
+            try:
+                tw.destroy()
+            except Exception:
+                pass
 
 class HeartRateWidget:
     CONTROL_REVEAL_DELAY_SECONDS = 1.5
     CONTROL_HIDE_DELAY_SECONDS = 1.0
-    CONTROL_MIN_WIDTH = 650
-    CONTROL_MIN_HEIGHT = 400
+    CONTROL_MIN_WIDTH = 700
+    CONTROL_MIN_HEIGHT = 452
 
     CONTROL_COLORS = {
-        "backdrop": "#202225",
-        "surface": "#2A2D31",
-        "surface_hover": "#34383E",
-        "border": "#3A3E44",
-        "text": "#F2F4F7",
-        "secondary": "#A7ADB5",
-        "muted": "#747B85",
-        "selected": "#DDE1E6",
-        "selected_text": "#191B1E",
-        "trough": "#111315",
-        "exit": "#563235",
-        "exit_hover": "#704046",
-        "exit_text": "#F2D7D9",
+        "backdrop": "#15181E",
+        "surface": "#1D212A",
+        "control": "#252B37",
+        "control_hover": "#2F3746",
+        "surface_hover": "#2F3746",
+        "border": "#303644",
+        "selected_border": "#4A7EC7",
+        "text": "#F3F6FA",
+        "secondary": "#A8B2C2",
+        "muted": "#6E7889",
+        "selected": "#254770",
+        "selected_hover": "#2E578A",
+        "selected_text": "#F5F9FF",
+        "accent": "#5EA1FF",
+        "discord": "#5865F2",
+        "discord_subtle": "#2A325C",
+        "trough": "#101319",
+        "exit": "#4B262B",
+        "exit_hover": "#68323A",
+        "exit_text": "#FFD6DA",
     }
 
     def __init__(
@@ -228,34 +324,35 @@ class HeartRateWidget:
         *,
         enable_experimental_clevo_ipc=False,
         keyboard_sync_default_on=False,
+        guild_settings=None,
     ):
         self.root = root
         self.root.title("Live HR")
         self.root.attributes("-topmost", True)
-        self.root.geometry("650x400+-180+-100")
-        
+        self.root.geometry(f"{self.CONTROL_MIN_WIDTH}x{self.CONTROL_MIN_HEIGHT}+-180+-100")
+
         # --- ALLOW RESIZING ---
         self.root.resizable(True, True)
         self.root.minsize(self.CONTROL_MIN_WIDTH, self.CONTROL_MIN_HEIGHT)
-        
+
         # --- TRANSPARENCY SETUP ---
-        self.bg_color = "#000001" 
+        self.bg_color = "#000001"
         self.root.configure(bg=self.bg_color)
         self.root.attributes("-transparentcolor", self.bg_color)
-        
+
         # Start borderless
         self.root.overrideredirect(True)
         # Force taskbar icon after the window is mapped
         self.root.after(50, self._force_taskbar_icon)
-        
+
         # The drawing canvas
         self.canvas = tk.Canvas(root, bg=self.bg_color, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
-        
+
         # --- STATE VARIABLES ---
         self.current_bpm = 0
         self.status_text = "Starting..."
-        self.base_font_size = 32
+        self.base_font_size = 34
         self.pulse_phase = 0.0
         pulse_now = time.perf_counter()
         self._pulse_clock = PulseClock(now=pulse_now)
@@ -268,11 +365,19 @@ class HeartRateWidget:
         self.last_received_bpm = 0
         self.last_bpm_received_time = time.time()
         self.last_bpm_received_monotonic = pulse_now
-        
-        # Hover state logic
+
+        # Hover & modal state logic
         self.controls_visible = False
+        self.controls_pinned = False
+        self._popup_hold_count = 0
         self.last_hover_time = time.time()
-        
+
+        # Discord per-server settings
+        self.guild_settings = guild_settings or DiscordGuildSettings(DEFAULT_GUILD_SETTINGS_PATH)
+        self._discord_servers_dialog = None
+        self._guild_fetch_in_flight = False
+        self._context_menu = None
+
         self._updating_sync_var = False
         self._updating_keyboard_sync_var = False
         self._keyboard_sync_opt_in = bool(enable_experimental_clevo_ipc)
@@ -291,14 +396,35 @@ class HeartRateWidget:
         self._keyboard_sync_poll_job = None
         self._screen_off_enabled = False
         self._hibernate_enabled = False
-        
+
+        # --- HEADER QUICK CONTROLS ---
+        self.pin_controls_button = self._create_action_button(
+            "Pin",
+            self._on_pin_controls_click,
+            subtle=True,
+            font=("Segoe UI", 8),
+            padx=6,
+            pady=1,
+        )
+        ToolTip(self.pin_controls_button, "Keep controls open while your cursor moves away")
+
+        self.hide_controls_button = self._create_action_button(
+            "−",
+            self._on_hide_controls_click,
+            subtle=True,
+            font=("Segoe UI", 9, "bold"),
+            padx=4,
+            pady=0,
+        )
+        ToolTip(self.hide_controls_button, "Collapse control panel now (Esc)")
+
         # --- HOVER CONTROLS ---
         self.pulse_var = tk.BooleanVar(value=True)
         self.pulse_var.trace_add("write", self._on_pulse_toggle)
         self.checkbox = self._create_toggle(self.pulse_var, "Pulse animation")
         ToolTip(self.checkbox, "Toggle visual pulse animation")
 
-        self.heartbeat_sound_var = tk.BooleanVar(value=True)
+        self.heartbeat_sound_var = tk.BooleanVar(value=False)
         self.heartbeat_sound_var.trace_add("write", self._on_heartbeat_sound_toggle)
         self.heartbeat_sound_checkbox = self._create_toggle(
             self.heartbeat_sound_var,
@@ -346,7 +472,17 @@ class HeartRateWidget:
         self.discord_var = tk.BooleanVar(value=False)
         self.discord_var.trace_add("write", self._on_discord_toggle)
         self.discord_checkbox = self._create_toggle(self.discord_var, "Discord bot")
-        ToolTip(self.discord_checkbox, "Share your heart rate to Discord")
+        ToolTip(self.discord_checkbox, "Share your live heart rate via BPMsworth on Discord")
+
+        self.discord_servers_button = self._create_action_button(
+            "Discord servers…",
+            self._on_discord_servers_click,
+            anchor="w",
+        )
+        ToolTip(
+            self.discord_servers_button,
+            "Choose which Discord servers show BPMsworth's live BPM nickname",
+        )
 
         self.sync_link_var = tk.BooleanVar(value=False)
         self.sync_link_var.trace_add("write", self._on_sync_link_toggle)
@@ -354,8 +490,9 @@ class HeartRateWidget:
         ToolTip(self.sync_link_checkbox, "Link with the phone app to share this Fitbit's heart rate over your local network")
 
         self.pair_code_button = self._create_action_button(
-            "Pair code",
+            "Pair code…",
             self._on_pair_code_click,
+            anchor="w",
         )
         ToolTip(self.pair_code_button, "View or enter the pairing code shared with the phone app")
 
@@ -370,15 +507,28 @@ class HeartRateWidget:
                 "Heart-rate color and pulse-brightness sync. Activation remains blocked unless "
                 "a qualified, reversible OEM lighting-only IPC is available."
             )
+            kb_hint_text = "Experimental Clevo lighting sync\nWaiting for background service…"
         else:
             keyboard_sync_tip = (
                 "Keyboard sync was disabled for this session. Relaunch without "
                 "--disable-experimental-clevo-ipc to make it available."
             )
+            kb_hint_text = "Disabled for this session via\n--disable-experimental-clevo-ipc"
         # The background event loop publishes a readiness handshake only after
         # its shutdown event exists. No keyboard work is accepted before then.
         self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
         ToolTip(self.keyboard_sync_checkbox, keyboard_sync_tip)
+
+        self.keyboard_sync_status_label = tk.Label(
+            self.root,
+            text=kb_hint_text,
+            bg=self.CONTROL_COLORS["surface"],
+            fg=self.CONTROL_COLORS["muted"],
+            font=("Segoe UI", 8),
+            anchor="nw",
+            justify="left",
+            wraplength=186,
+        )
 
         # Construction stays inert. Default-on activation occurs only after the
         # background loop is ready and the signed broker completes its safety probe.
@@ -389,17 +539,17 @@ class HeartRateWidget:
         self.new_threshold_var = tk.BooleanVar(value=True)
         self.new_threshold_var.trace_add("write", self._on_threshold_toggle)
         self.threshold_checkbox = self._create_toggle(self.new_threshold_var, "Sitting thresholds")
-        ToolTip(self.threshold_checkbox, "Toggle between new and old color thresholds")
+        ToolTip(self.threshold_checkbox, "Toggle between sitting (58–100) and standard (60–155) color thresholds")
 
         self.heartbeat_volume_var = tk.IntVar(value=100)
-
         self.heartbeat_volume_var.trace_add("write", self._on_heartbeat_volume_change)
-
         self.heartbeat_volume_scale = self._create_scale(
             self.heartbeat_volume_var,
-            "Heartbeat volume %",
+            "Heartbeat volume",
             0,
             100,
+            value_formatter=lambda v: f"{v}%",
+            accent_color="#E2647C",
         )
 
         self._updating_brightness_sliders = False
@@ -409,15 +559,19 @@ class HeartRateWidget:
         self.max_brightness_var.trace_add("write", self._on_max_brightness_change)
         self.min_brightness_scale = self._create_scale(
             self.min_brightness_var,
-            "Minimum brightness",
+            "Min brightness",
             0,
             4,
+            value_formatter=lambda v: f"{v} / 4",
+            show_ticks=True,
         )
         self.max_brightness_scale = self._create_scale(
             self.max_brightness_var,
-            "Maximum brightness",
+            "Max brightness",
             0,
             4,
+            value_formatter=lambda v: f"{v} / 4",
+            show_ticks=True,
         )
 
         self.exit_button = self._create_action_button(
@@ -428,40 +582,47 @@ class HeartRateWidget:
         ToolTip(self.exit_button, "Exit the application safely")
 
         self._hover_controls = (
+            self.pin_controls_button,
+            self.hide_controls_button,
             self.checkbox,
             self.heartbeat_sound_checkbox,
+            self.heartbeat_sound_preset_label,
+            self.heartbeat_sound_preset_dropdown,
             self.topmost_checkbox,
             self.screen_off_checkbox,
             self.hibernate_checkbox,
             self.threshold_checkbox,
             self.discord_checkbox,
+            self.discord_servers_button,
             self.sync_link_checkbox,
             self.pair_code_button,
             self.keyboard_sync_checkbox,
-            self.heartbeat_sound_preset_label,
-            self.heartbeat_sound_preset_dropdown,
+            self.keyboard_sync_status_label,
             self.min_brightness_scale,
             self.max_brightness_scale,
             self.heartbeat_volume_scale,
             self.exit_button,
         )
-        
-        # --- DRAG HANDLE (visible box for moving the window) ---
+
+        # --- DRAG HANDLE & QUICK INTERACTIONS ---
         self._drag_start_x = 0
         self._drag_start_y = 0
         self._dragging = False
         self.canvas.bind("<ButtonPress-1>", self._on_drag_start)
         self.canvas.bind("<B1-Motion>", self._on_drag_motion)
         self.canvas.bind("<ButtonRelease-1>", self._on_drag_end)
-        
+        self.canvas.bind("<Double-Button-1>", self._on_canvas_double_click)
+        self.canvas.bind("<Button-3>", self._on_context_menu)
+        self.root.bind("<Escape>", self._on_escape_key)
+
         # Track when cursor left the window for delayed hide
         self._cursor_left_time = None
         self._cursor_entered_time = None
-        
+
         self.canvas.bind("<Enter>", self.on_enter)
         self.canvas.bind("<Leave>", self.on_leave)
         self.canvas.bind("<Motion>", self.on_motion)
-        
+
         # --- EVENT CACHING ---
         self._cached_window_size = (self.CONTROL_MIN_WIDTH, self.CONTROL_MIN_HEIGHT)
         self.root.bind("<Configure>", self._on_configure)
@@ -470,7 +631,7 @@ class HeartRateWidget:
         # --- PERSISTENT CANVAS ITEMS (created once, updated in-place via itemconfigure) ---
         hover_tags = ("hover_decor",)
         self._bg_rect = self.canvas.create_polygon(
-            *self._rounded_rect_points(8, 8, 592, 342, 16),
+            *self._rounded_rect_points(8, 8, 692, 444, 16),
             fill=self.CONTROL_COLORS["backdrop"],
             outline=self.CONTROL_COLORS["border"],
             width=2,
@@ -480,7 +641,7 @@ class HeartRateWidget:
             tags=hover_tags,
         )
         self._left_panel = self.canvas.create_polygon(
-            *self._rounded_rect_points(14, 44, 206, 278, 10),
+            *self._rounded_rect_points(16, 52, 226, 340, 10),
             fill=self.CONTROL_COLORS["surface"],
             outline=self.CONTROL_COLORS["border"],
             width=1,
@@ -490,7 +651,7 @@ class HeartRateWidget:
             tags=hover_tags,
         )
         self._right_panel = self.canvas.create_polygon(
-            *self._rounded_rect_points(394, 44, 586, 278, 10),
+            *self._rounded_rect_points(474, 52, 684, 340, 10),
             fill=self.CONTROL_COLORS["surface"],
             outline=self.CONTROL_COLORS["border"],
             width=1,
@@ -500,7 +661,7 @@ class HeartRateWidget:
             tags=hover_tags,
         )
         self._levels_panel = self.canvas.create_polygon(
-            *self._rounded_rect_points(14, 284, 586, 342, 10),
+            *self._rounded_rect_points(16, 346, 684, 438, 10),
             fill=self.CONTROL_COLORS["surface"],
             outline=self.CONTROL_COLORS["border"],
             width=1,
@@ -511,29 +672,29 @@ class HeartRateWidget:
         )
         self._header_divider = self.canvas.create_line(
             18,
-            38,
-            582,
-            38,
+            44,
+            682,
+            44,
             fill=self.CONTROL_COLORS["border"],
             width=1,
             state="hidden",
             tags=hover_tags,
         )
         self._left_divider = self.canvas.create_line(
-            22,
-            130,
-            198,
-            130,
+            24,
+            186,
+            218,
+            186,
             fill=self.CONTROL_COLORS["border"],
             width=1,
             state="hidden",
             tags=hover_tags,
         )
         self._right_divider = self.canvas.create_line(
-            402,
-            160,
-            578,
-            160,
+            482,
+            203,
+            676,
+            203,
             fill=self.CONTROL_COLORS["border"],
             width=1,
             state="hidden",
@@ -546,25 +707,125 @@ class HeartRateWidget:
             "state": "hidden",
             "tags": hover_tags,
         }
-        self._experience_title = self.canvas.create_text(22, 50, text="EXPERIENCE", **group_text)
-        self._system_title = self.canvas.create_text(22, 138, text="SYSTEM", **group_text)
-        self._connections_title = self.canvas.create_text(402, 50, text="CONNECTIONS", **group_text)
-        self._hardware_title = self.canvas.create_text(402, 168, text="HARDWARE", **group_text)
+        self._experience_title = self.canvas.create_text(24, 59, text="DISPLAY & AUDIO", **group_text)
+        self._system_title = self.canvas.create_text(24, 194, text="SYSTEM & POWER", **group_text)
+        self._connections_title = self.canvas.create_text(482, 59, text="DISCORD & SYNC", **group_text)
+        self._hardware_title = self.canvas.create_text(482, 211, text="KEYBOARD LIGHTING", **group_text)
+        self._header_status_text = self.canvas.create_text(
+            22,
+            26,
+            text="○ LIVE HR",
+            font=("Segoe UI", 8, "bold"),
+            fill=self.CONTROL_COLORS["secondary"],
+            anchor="w",
+            state="hidden",
+            tags=hover_tags,
+        )
         self._drag_text = self.canvas.create_text(
-            300,
-            23,
-            text="···  DRAG EMPTY SPACE TO MOVE  ···",
-            font=("Segoe UI", 9),
+            350,
+            26,
+            text="···  DRAG TO MOVE · RIGHT-CLICK MENU  ···",
+            font=("Segoe UI", 8),
+            fill=self.CONTROL_COLORS["muted"],
+            state="hidden",
+            tags=hover_tags,
+        )
+        self._footer_hint_text = self.canvas.create_text(
+            26,
+            420,
+            text="Right-click widget for quick menu · Double-click BPM to toggle",
+            font=("Segoe UI", 8),
+            fill=self.CONTROL_COLORS["muted"],
+            anchor="w",
+            state="hidden",
+            tags=hover_tags,
+        )
+        # Center HUD contextual telemetry (visible only when controls are shown)
+        self._zone_badge_bg = self.canvas.create_polygon(
+            *self._rounded_rect_points(286, 98, 414, 120, 10),
+            fill=self.CONTROL_COLORS["surface"],
+            outline=self.CONTROL_COLORS["border"],
+            width=1,
+            smooth=True,
+            splinesteps=16,
+            state="hidden",
+            tags=hover_tags,
+        )
+        self._zone_badge_text = self.canvas.create_text(
+            350,
+            109,
+            text="○ WAITING FOR HR",
+            font=("Segoe UI", 8, "bold"),
             fill=self.CONTROL_COLORS["secondary"],
             state="hidden",
             tags=hover_tags,
         )
-        self._bpm_outlines = [self.canvas.create_text(0, 0, text="", font=("Helvetica", 32, "bold"), fill="black") for _ in range(4)]
-        self._bpm_text = self.canvas.create_text(0, 0, text="", font=("Helvetica", 32, "bold"), fill="white")
-        self._time_outlines = [self.canvas.create_text(0, 0, text="", font=("Helvetica", 14, "bold"), fill="black") for _ in range(4)]
-        self._time_text = self.canvas.create_text(0, 0, text="", font=("Helvetica", 14, "bold"), fill="white")
-        self._uptime_outlines = [self.canvas.create_text(0, 0, text="", font=("Helvetica", 14, "bold"), fill="black") for _ in range(4)]
-        self._uptime_text = self.canvas.create_text(0, 0, text="", font=("Helvetica", 14, "bold"), fill="white")
+        self._zone_bar_bg = self.canvas.create_line(
+            262,
+            270,
+            438,
+            270,
+            fill=self.CONTROL_COLORS["trough"],
+            width=6,
+            capstyle=tk.ROUND,
+            state="hidden",
+            tags=hover_tags,
+        )
+        self._zone_bar_fill = self.canvas.create_line(
+            262,
+            270,
+            262,
+            270,
+            fill=self.CONTROL_COLORS["accent"],
+            width=6,
+            capstyle=tk.ROUND,
+            state="hidden",
+            tags=hover_tags,
+        )
+        self._zone_bar_marker = self.canvas.create_oval(
+            258,
+            266,
+            266,
+            274,
+            fill=self.CONTROL_COLORS["text"],
+            outline=self.CONTROL_COLORS["backdrop"],
+            width=1,
+            state="hidden",
+            tags=hover_tags,
+        )
+        self._center_summary_text = self.canvas.create_text(
+            350,
+            294,
+            text="",
+            font=("Segoe UI", 8),
+            fill=self.CONTROL_COLORS["secondary"],
+            state="hidden",
+            tags=hover_tags,
+        )
+
+        # Crisp 8-direction outline for hero BPM + 4-direction outline for time & uptime
+        outline_color = "#0C0E12"
+        self._bpm_outlines = [
+            self.canvas.create_text(0, 0, text="", font=("Segoe UI", self.base_font_size, "bold"), fill=outline_color)
+            for _ in range(8)
+        ]
+        self._bpm_text = self.canvas.create_text(
+            0, 0, text="", font=("Segoe UI", self.base_font_size, "bold"), fill="white"
+        )
+        self._time_outlines = [
+            self.canvas.create_text(0, 0, text="", font=("Segoe UI", 13, "bold"), fill=outline_color)
+            for _ in range(4)
+        ]
+        self._time_text = self.canvas.create_text(
+            0, 0, text="", font=("Segoe UI", 13, "bold"), fill="#F3F6FA"
+        )
+        self._uptime_outlines = [
+            self.canvas.create_text(0, 0, text="", font=("Segoe UI", 12, "bold"), fill=outline_color)
+            for _ in range(4)
+        ]
+        self._uptime_text = self.canvas.create_text(
+            0, 0, text="", font=("Segoe UI", 12, "bold"), fill="#D0D7E2"
+        )
         self._idle_hover_items = (
             self._bpm_text,
             *self._bpm_outlines,
@@ -593,12 +854,13 @@ class HeartRateWidget:
         self._on_topmost_toggle()
         self._style_toggle(self.sync_link_checkbox, False, "Link device")
         self._on_discord_toggle()
+        self._refresh_discord_servers_ui()
         self._on_hibernate_toggle()
         self._on_screen_off_toggle()
         self._style_toggle(
             self.keyboard_sync_checkbox,
             False,
-            "Keyboard sync (experimental)",
+            "Keyboard sync",
         )
         self._on_threshold_toggle()
         self._keyboard_sync_poll_job = self.root.after(
@@ -626,46 +888,78 @@ class HeartRateWidget:
             x1, y1,
         )
 
+    def _attach_hover_feedback(self, widget, normal_bg_fn, hover_bg_fn):
+        def _on_enter(_event):
+            if str(widget.cget("state")) == str(tk.DISABLED):
+                return
+            widget.config(bg=hover_bg_fn())
+
+        def _on_leave(_event):
+            if str(widget.cget("state")) == str(tk.DISABLED):
+                return
+            widget.config(bg=normal_bg_fn())
+
+        widget.bind("<Enter>", _on_enter, add="+")
+        widget.bind("<Leave>", _on_leave, add="+")
+
     def _create_toggle(self, variable, label):
         colors = self.CONTROL_COLORS
-        return tk.Checkbutton(
+        btn = tk.Checkbutton(
             self.root,
             text=f"○ {label}",
             variable=variable,
             indicatoron=False,
-            bg=colors["surface"],
+            bg=colors["control"],
             fg=colors["secondary"],
-            selectcolor=colors["surface"],
-            activebackground=colors["surface_hover"],
+            selectcolor=colors["control"],
+            activebackground=colors["control_hover"],
             activeforeground=colors["text"],
             disabledforeground=colors["muted"],
             font=("Segoe UI", 9),
             anchor="w",
             justify="left",
-            padx=8,
+            padx=9,
             pady=2,
             cursor="hand2",
             bd=0,
             relief="flat",
             overrelief="flat",
-            highlightthickness=1,
-            highlightbackground=colors["border"],
-            highlightcolor=colors["text"],
+            highlightthickness=0,
             takefocus=True,
         )
+        self._attach_hover_feedback(
+            btn,
+            lambda: colors["selected"] if variable.get() else colors["control"],
+            lambda: colors["selected_hover"] if variable.get() else colors["control_hover"],
+        )
+        return btn
 
-    def _create_action_button(self, label, command, destructive=False):
+    def _create_action_button(
+        self,
+        label,
+        command,
+        destructive=False,
+        subtle=False,
+        anchor="center",
+        font=("Segoe UI", 9),
+        padx=9,
+        pady=2,
+    ):
         colors = self.CONTROL_COLORS
         if destructive:
             background = colors["exit"]
             foreground = colors["exit_text"]
             active_background = colors["exit_hover"]
-        else:
+        elif subtle:
             background = colors["surface"]
             foreground = colors["secondary"]
-            active_background = colors["surface_hover"]
+            active_background = colors["control_hover"]
+        else:
+            background = colors["control"]
+            foreground = colors["text"]
+            active_background = colors["control_hover"]
 
-        return tk.Button(
+        btn = tk.Button(
             self.root,
             text=label,
             command=command,
@@ -674,109 +968,163 @@ class HeartRateWidget:
             activebackground=active_background,
             activeforeground=colors["text"],
             disabledforeground=colors["muted"],
-            font=("Segoe UI", 9),
-            padx=8,
-            pady=2,
+            font=font,
+            anchor=anchor,
+            padx=padx,
+            pady=pady,
             cursor="hand2",
             bd=0,
             relief="flat",
             overrelief="flat",
-            highlightthickness=1,
-            highlightbackground=colors["border"],
-            highlightcolor=colors["text"],
+            highlightthickness=0,
             takefocus=True,
         )
+        btn._normal_bg = background
+        btn._hover_bg = active_background
+        self._attach_hover_feedback(
+            btn,
+            lambda b=btn: b._normal_bg,
+            lambda b=btn: b._hover_bg,
+        )
+        return btn
 
-    def _create_scale(self, variable, label, minimum, maximum):
-        colors = self.CONTROL_COLORS
-        return tk.Scale(
+    def _create_scale(
+        self,
+        variable,
+        label,
+        minimum,
+        maximum,
+        *,
+        value_formatter=None,
+        accent_color=None,
+        show_ticks=False,
+    ):
+        return ModernSlider(
             self.root,
-            from_=minimum,
-            to=maximum,
-            orient=tk.HORIZONTAL,
             variable=variable,
             label=label,
-            bg=colors["surface"],
-            fg=colors["secondary"],
-            activebackground=colors["selected"],
-            troughcolor=colors["trough"],
-            highlightthickness=0,
-            bd=0,
-            font=("Segoe UI", 8),
-            width=6,
-            sliderlength=14,
-            sliderrelief="flat",
-            showvalue=True,
-            resolution=1,
-            cursor="hand2",
-            takefocus=True,
+            from_=minimum,
+            to=maximum,
+            colors=self.CONTROL_COLORS,
+            value_formatter=value_formatter,
+            accent_color=accent_color,
+            show_ticks=show_ticks,
         )
 
     def _create_dropdown(self, variable, options):
         colors = self.CONTROL_COLORS
-        dropdown = tk.OptionMenu(self.root, variable, *options)
-        dropdown.config(
-            bg=colors["surface"],
-            fg=colors["secondary"],
-            activebackground=colors["surface_hover"],
+        dropdown = tk.Menubutton(
+            self.root,
+            text=f"{variable.get()}  ▾",
+            bg=colors["control"],
+            fg=colors["text"],
+            activebackground=colors["control_hover"],
             activeforeground=colors["text"],
             disabledforeground=colors["muted"],
             font=("Segoe UI", 9),
             anchor="w",
             justify="left",
-            padx=8,
+            padx=9,
             pady=2,
             cursor="hand2",
             bd=0,
             relief="flat",
-            highlightthickness=1,
-            highlightbackground=colors["border"],
-            highlightcolor=colors["text"],
+            highlightthickness=0,
             takefocus=True,
+            direction="below",
         )
-        dropdown["menu"].config(
+        menu = tk.Menu(
+            dropdown,
+            tearoff=False,
             bg=colors["surface"],
-            fg=colors["secondary"],
+            fg=colors["text"],
             activebackground=colors["selected"],
             activeforeground=colors["selected_text"],
+            selectcolor=colors["accent"],
             font=("Segoe UI", 9),
             bd=0,
+            relief="flat",
         )
+        for option in options:
+            menu.add_radiobutton(
+                label=option,
+                variable=variable,
+                value=option,
+            )
+        dropdown["menu"] = menu
+        variable.trace_add(
+            "write",
+            lambda *_a: dropdown.config(text=f"{variable.get()}  ▾"),
+        )
+        self._attach_hover_feedback(
+            dropdown,
+            lambda: colors["control"],
+            lambda: colors["control_hover"],
+        )
+        # Keep the hover panel open while the dropdown menu is active.
+        dropdown.bind("<ButtonPress-1>", lambda _e: self._pulse_popup_hold(600), add="+")
         return dropdown
 
     def _hover_control_placements(self, width, height):
-        left_x = 22
-        right_x = width - 198
-        control_width = 176
+        left_x = 24
+        control_width = 194
         control_height = 25
+        right_x = width - 24 - control_width
 
-        levels_x = 22
-        levels_gap = 6
-        levels_inner_width = width - 44
+        levels_x = 26
+        levels_gap = 14
+        levels_inner_width = width - 52
         scale_width = (levels_inner_width - (2 * levels_gap)) // 3
-        # Keep the sliders above the dedicated exit-button row.
-        scale_y = height - 101
+        # Keep the sliders above the dedicated footer/exit-button row.
+        scale_y = height - 99
 
-        placements = [
-            (self.checkbox, {"x": left_x, "y": 67, "width": control_width, "height": control_height}),
-            (self.heartbeat_sound_checkbox, {"x": left_x, "y": 97, "width": control_width, "height": control_height}),
-            (self.topmost_checkbox, {"x": left_x, "y": 155, "width": control_width, "height": control_height}),
-            (self.screen_off_checkbox, {"x": left_x, "y": 183, "width": control_width, "height": control_height}),
-            (self.hibernate_checkbox, {"x": left_x, "y": 211, "width": control_width, "height": control_height}),
-            (self.threshold_checkbox, {"x": left_x, "y": 239, "width": control_width, "height": control_height}),
-            (self.discord_checkbox, {"x": right_x, "y": 67, "width": control_width, "height": control_height}),
-            (self.sync_link_checkbox, {"x": right_x, "y": 97, "width": control_width, "height": control_height}),
-            (self.pair_code_button, {"x": right_x, "y": 127, "width": control_width, "height": control_height}),
-            (self.keyboard_sync_checkbox, {"x": right_x, "y": 185, "width": control_width, "height": control_height}),
-        ]
+        placements = []
+
+        pin_btn = getattr(self, "pin_controls_button", None)
+        hide_btn = getattr(self, "hide_controls_button", None)
+        if pin_btn is not None:
+            placements.append((pin_btn, {"x": width - 110, "y": 15, "width": 62, "height": 22}))
+        if hide_btn is not None:
+            placements.append((hide_btn, {"x": width - 42, "y": 15, "width": 24, "height": 22}))
+
+        placements.extend((
+            (self.checkbox, {"x": left_x, "y": 76, "width": control_width, "height": control_height}),
+            (self.heartbeat_sound_checkbox, {"x": left_x, "y": 105, "width": control_width, "height": control_height}),
+        ))
 
         preset_label = getattr(self, "heartbeat_sound_preset_label", None)
         preset_dropdown = getattr(self, "heartbeat_sound_preset_dropdown", None)
         if preset_label is not None and preset_dropdown is not None:
             placements.extend((
-                (preset_label, {"x": right_x, "y": 215, "width": control_width, "height": 16}),
-                (preset_dropdown, {"x": right_x, "y": 233, "width": control_width, "height": 27}),
+                (preset_label, {"x": left_x, "y": 135, "width": control_width, "height": 14}),
+                (preset_dropdown, {"x": left_x, "y": 151, "width": control_width, "height": 26}),
             ))
+
+        placements.extend((
+            (self.topmost_checkbox, {"x": left_x, "y": 212, "width": control_width, "height": control_height}),
+            (self.screen_off_checkbox, {"x": left_x, "y": 241, "width": control_width, "height": control_height}),
+            (self.hibernate_checkbox, {"x": left_x, "y": 270, "width": control_width, "height": control_height}),
+            (self.threshold_checkbox, {"x": left_x, "y": 299, "width": control_width, "height": control_height}),
+            (self.discord_checkbox, {"x": right_x, "y": 76, "width": control_width, "height": control_height}),
+        ))
+
+        servers_btn = getattr(self, "discord_servers_button", None)
+        if servers_btn is not None:
+            placements.append(
+                (servers_btn, {"x": right_x, "y": 105, "width": control_width, "height": control_height})
+            )
+
+        placements.extend((
+            (self.sync_link_checkbox, {"x": right_x, "y": 138, "width": control_width, "height": control_height}),
+            (self.pair_code_button, {"x": right_x, "y": 167, "width": control_width, "height": control_height}),
+            (self.keyboard_sync_checkbox, {"x": right_x, "y": 229, "width": control_width, "height": control_height}),
+        ))
+
+        kb_status = getattr(self, "keyboard_sync_status_label", None)
+        if kb_status is not None:
+            placements.append(
+                (kb_status, {"x": right_x, "y": 262, "width": control_width, "height": 54})
+            )
 
         placements.extend((
             (
@@ -785,7 +1133,7 @@ class HeartRateWidget:
                     "x": levels_x,
                     "y": scale_y,
                     "width": scale_width,
-                    "height": 54,
+                    "height": 46,
                 },
             ),
             (
@@ -794,7 +1142,7 @@ class HeartRateWidget:
                     "x": levels_x + scale_width + levels_gap,
                     "y": scale_y,
                     "width": scale_width,
-                    "height": 54,
+                    "height": 46,
                 },
             ),
             (
@@ -803,12 +1151,19 @@ class HeartRateWidget:
                     "x": levels_x + (2 * (scale_width + levels_gap)),
                     "y": scale_y,
                     "width": scale_width,
-                    "height": 54,
+                    "height": 46,
                 },
             ),
-            (self.exit_button, {"x": width - 76, "y": height - 40, "width": 60, "height": 24}),
+            (self.exit_button, {"x": width - 86, "y": height - 44, "width": 62, "height": 24}),
         ))
         return tuple(placements)
+
+    def _center_metric_anchor(self, width, height):
+        width = max(self.CONTROL_MIN_WIDTH, int(width))
+        height = max(self.CONTROL_MIN_HEIGHT, int(height))
+        cx = width // 2
+        cy = (52 + (height - 112)) // 2
+        return cx, cy
 
     def _layout_hover_panel(self, width=None, height=None):
         if width is None or height is None:
@@ -816,9 +1171,10 @@ class HeartRateWidget:
 
         width = max(self.CONTROL_MIN_WIDTH, int(width))
         height = max(self.CONTROL_MIN_HEIGHT, int(height))
-        right_panel_x = width - 206
-        panel_bottom = height - 110
-        levels_top = height - 104
+        right_panel_x = width - 226
+        right_inner_x = width - 218
+        panel_bottom = height - 112
+        levels_top = height - 106
 
         self.canvas.coords(
             self._bg_rect,
@@ -826,24 +1182,37 @@ class HeartRateWidget:
         )
         self.canvas.coords(
             self._left_panel,
-            *self._rounded_rect_points(14, 44, 206, panel_bottom, 10),
+            *self._rounded_rect_points(16, 52, 226, panel_bottom, 10),
         )
         self.canvas.coords(
             self._right_panel,
-            *self._rounded_rect_points(right_panel_x, 44, width - 14, panel_bottom, 10),
+            *self._rounded_rect_points(right_panel_x, 52, width - 16, panel_bottom, 10),
         )
         self.canvas.coords(
             self._levels_panel,
-            *self._rounded_rect_points(14, levels_top, width - 14, height - 8, 10),
+            *self._rounded_rect_points(16, levels_top, width - 16, height - 14, 10),
         )
-        self.canvas.coords(self._header_divider, 18, 38, width - 18, 38)
-        self.canvas.coords(self._left_divider, 22, 130, 198, 130)
-        self.canvas.coords(self._right_divider, width - 198, 160, width - 22, 160)
-        self.canvas.coords(self._experience_title, 22, 50)
-        self.canvas.coords(self._system_title, 22, 138)
-        self.canvas.coords(self._connections_title, width - 198, 50)
-        self.canvas.coords(self._hardware_title, width - 198, 168)
-        self.canvas.coords(self._drag_text, width // 2, 23)
+        self.canvas.coords(self._header_divider, 18, 44, width - 18, 44)
+        self.canvas.coords(self._left_divider, 24, 186, 218, 186)
+        self.canvas.coords(self._right_divider, right_inner_x, 203, width - 24, 203)
+        self.canvas.coords(self._experience_title, 24, 59)
+        self.canvas.coords(self._system_title, 24, 194)
+        self.canvas.coords(self._connections_title, right_inner_x, 59)
+        self.canvas.coords(self._hardware_title, right_inner_x, 211)
+        self.canvas.coords(self._drag_text, width // 2, 26)
+
+        if hasattr(self, "_header_status_text"):
+            self.canvas.coords(self._header_status_text, 22, 26)
+        if hasattr(self, "_footer_hint_text"):
+            self.canvas.coords(self._footer_hint_text, 26, height - 32)
+        if hasattr(self, "_zone_badge_bg"):
+            cx, cy = self._center_metric_anchor(width, height)
+            self.canvas.coords(
+                self._zone_badge_bg,
+                *self._rounded_rect_points(cx - 68, cy - 96, cx + 68, cy - 74, 10),
+            )
+            self.canvas.coords(self._zone_badge_text, cx, cy - 85)
+            self._update_center_telemetry_canvas(width, height)
 
         placements = self._hover_control_placements(width, height)
         self._current_hover_placements = placements
@@ -869,7 +1238,73 @@ class HeartRateWidget:
         self._set_controls_visible(True)
 
     def _hide_controls(self):
+        self.controls_pinned = False
+        self._update_pin_button_style()
         self._set_controls_visible(False)
+
+    def _update_pin_button_style(self):
+        pin_btn = getattr(self, "pin_controls_button", None)
+        if pin_btn is None:
+            return
+        c = self.CONTROL_COLORS
+        if getattr(self, "controls_pinned", False):
+            pin_btn._normal_bg = c["selected"]
+            pin_btn._hover_bg = c["selected_hover"]
+            pin_btn.config(
+                text="● Pinned",
+                bg=c["selected"],
+                fg=c["selected_text"],
+                activebackground=c["selected_hover"],
+                activeforeground=c["selected_text"],
+            )
+        else:
+            pin_btn._normal_bg = c["surface"]
+            pin_btn._hover_bg = c["control_hover"]
+            pin_btn.config(
+                text="Pin",
+                bg=c["surface"],
+                fg=c["secondary"],
+                activebackground=c["control_hover"],
+                activeforeground=c["text"],
+            )
+
+    def _on_pin_controls_click(self):
+        self.controls_pinned = not getattr(self, "controls_pinned", False)
+        self._cursor_left_time = None
+        self._update_pin_button_style()
+
+    def _on_hide_controls_click(self):
+        self._hide_controls()
+
+    def _on_escape_key(self, _event=None):
+        if self.controls_visible:
+            self._hide_controls()
+
+    def _pulse_popup_hold(self, duration_ms=600):
+        self._popup_hold_count = getattr(self, "_popup_hold_count", 0) + 1
+        self._cursor_left_time = None
+
+        def _release():
+            self._popup_hold_count = max(0, getattr(self, "_popup_hold_count", 1) - 1)
+
+        try:
+            self.root.after(duration_ms, _release)
+        except Exception:
+            _release()
+
+    def _has_active_modal_or_pin(self):
+        if getattr(self, "controls_pinned", False):
+            return True
+        if getattr(self, "_popup_hold_count", 0) > 0:
+            return True
+        dialog = getattr(self, "_discord_servers_dialog", None)
+        if dialog is not None:
+            try:
+                if dialog.winfo_exists():
+                    return True
+            except Exception:
+                pass
+        return False
 
     def _point_over_idle_text(self, x, y):
         if x is None or y is None:
@@ -883,7 +1318,7 @@ class HeartRateWidget:
 
     def _update_control_visibility(self, current_time, cursor_over_activation_target):
         if self.controls_visible:
-            if cursor_over_activation_target:
+            if cursor_over_activation_target or self._has_active_modal_or_pin():
                 self._cursor_left_time = None
                 return
 
@@ -939,16 +1374,16 @@ class HeartRateWidget:
                 bg=colors["selected"],
                 fg=colors["selected_text"],
                 selectcolor=colors["selected"],
-                activebackground=colors["selected"],
+                activebackground=colors["selected_hover"],
                 activeforeground=colors["selected_text"],
             )
         else:
             button.config(
                 text=f"○ {label}",
-                bg=colors["surface"],
+                bg=colors["control"],
                 fg=colors["secondary"],
-                selectcolor=colors["surface"],
-                activebackground=colors["surface_hover"],
+                selectcolor=colors["control"],
+                activebackground=colors["control_hover"],
                 activeforeground=colors["text"],
             )
 
@@ -958,6 +1393,10 @@ class HeartRateWidget:
     def _on_heartbeat_sound_toggle(self, *args):
         is_on = self.heartbeat_sound_var.get()
         self._style_toggle(self.heartbeat_sound_checkbox, is_on, "Heartbeat sound")
+        volume_scale = getattr(self, "heartbeat_volume_scale", None)
+        if volume_scale is not None and hasattr(volume_scale, "set_dimmed"):
+            volume_scale.set_dimmed(not is_on)
+        self._refresh_tray_menu()
         if self._updating_heartbeat_sound_var:
             return
 
@@ -1244,6 +1683,7 @@ class HeartRateWidget:
     def _on_topmost_toggle(self, *args):
         self.root.attributes("-topmost", self.topmost_var.get())
         self._style_toggle(self.topmost_checkbox, self.topmost_var.get(), "Always on top")
+        self._refresh_tray_menu()
 
     def _on_screen_off_toggle(self, *args):
         self._screen_off_enabled = bool(self.screen_off_var.get())
@@ -1265,10 +1705,198 @@ class HeartRateWidget:
         self._style_toggle(self.discord_checkbox, is_on, "Discord bot")
         if is_on and not (sync_link_ref and sync_link_ref.role == ROLE_MIRROR):
             if _loop_ref:
-                asyncio.run_coroutine_threadsafe(start_discord_bot(), _loop_ref)
+                asyncio.run_coroutine_threadsafe(start_discord_bot(self), _loop_ref)
         else:
             if _loop_ref:
                 asyncio.run_coroutine_threadsafe(_close_discord(), _loop_ref)
+        self._refresh_discord_servers_ui()
+        self._refresh_tray_menu()
+
+    def _discord_servers_button_text(self):
+        guild_settings = getattr(self, "guild_settings", None)
+        if guild_settings is None:
+            return "Discord servers…"
+        enabled_count, total_known = guild_settings.summary_counts()
+        if total_known is not None:
+            return f"Discord servers ({enabled_count}/{total_known})…"
+        if guild_settings.configured:
+            return f"Discord servers ({enabled_count})…"
+        return "Discord servers…"
+
+    def _discord_status_summary(self):
+        guild_settings = getattr(self, "guild_settings", None)
+        is_on = bool(getattr(self, "discord_var", None) and self.discord_var.get())
+        if sync_link_ref and sync_link_ref.role == ROLE_MIRROR and is_on:
+            state = "Discord via host"
+        elif is_on:
+            state = "Discord on"
+        else:
+            state = "Discord off"
+        if guild_settings is None:
+            return state
+        enabled_count, total_known = guild_settings.summary_counts()
+        if total_known is not None:
+            return f"{state} · {enabled_count}/{total_known} servers"
+        if guild_settings.configured:
+            noun = "server" if enabled_count == 1 else "servers"
+            return f"{state} · {enabled_count} {noun}"
+        return f"{state} · all servers"
+
+    def _refresh_discord_servers_ui(self):
+        btn = getattr(self, "discord_servers_button", None)
+        if btn is not None:
+            btn.config(text=self._discord_servers_button_text())
+        dialog = getattr(self, "_discord_servers_dialog", None)
+        if dialog is not None:
+            try:
+                if dialog.winfo_exists():
+                    dialog.refresh_list()
+            except Exception:
+                self._discord_servers_dialog = None
+        if hasattr(self, "_center_summary_text") and hasattr(self, "canvas"):
+            try:
+                self.canvas.itemconfigure(
+                    self._center_summary_text,
+                    text=self._discord_status_summary(),
+                )
+            except Exception:
+                pass
+        self._refresh_tray_menu()
+
+    def _refresh_tray_menu(self):
+        icon = globals().get("_tray_icon_ref")
+        if icon is not None:
+            try:
+                icon.update_menu()
+            except Exception:
+                pass
+
+    def _on_discord_guilds_updated(self, guilds):
+        guild_settings = getattr(self, "guild_settings", None)
+        if guild_settings is not None:
+            guild_settings.update_known_guilds(guilds, replace=True)
+        self._refresh_discord_servers_ui()
+
+    def _set_discord_guild_enabled(self, guild_id, enabled):
+        guild_settings = getattr(self, "guild_settings", None)
+        if guild_settings is None:
+            return
+        guild_settings.set_enabled(guild_id, enabled)
+        self._refresh_discord_servers_ui()
+        if _bot_ref and not _bot_ref.is_closed() and _loop_ref and _loop_ref.is_running():
+            asyncio.run_coroutine_threadsafe(_bot_ref.sync_guild_nickname(guild_id), _loop_ref)
+
+    def _set_all_discord_guilds_enabled(self, enabled):
+        guild_settings = getattr(self, "guild_settings", None)
+        if guild_settings is None:
+            return
+        guild_settings.set_all(enabled)
+        self._refresh_discord_servers_ui()
+        if _bot_ref and not _bot_ref.is_closed() and _loop_ref and _loop_ref.is_running():
+            asyncio.run_coroutine_threadsafe(_bot_ref.sync_all_guild_nicknames(force=True), _loop_ref)
+
+    def _remove_discord_guild_id(self, guild_id):
+        guild_settings = getattr(self, "guild_settings", None)
+        if guild_settings is None:
+            return
+        guild_settings.remove_saved_id(guild_id)
+        self._refresh_discord_servers_ui()
+
+    def _refresh_discord_guilds_async(self, *, notify_dialog=True):
+        if _bot_ref and not _bot_ref.is_closed() and getattr(_bot_ref, "guilds", None):
+            self._on_discord_guilds_updated(list(_bot_ref.guilds))
+            dialog = getattr(self, "_discord_servers_dialog", None)
+            if notify_dialog and dialog is not None:
+                try:
+                    if dialog.winfo_exists():
+                        dialog.set_status("", loading=False)
+                except Exception:
+                    pass
+            return
+
+        if not DISCORD_TOKEN or DISCORD_TOKEN == "YOUR_BOT_TOKEN_HERE":
+            dialog = getattr(self, "_discord_servers_dialog", None)
+            if notify_dialog and dialog is not None:
+                try:
+                    if dialog.winfo_exists():
+                        dialog.set_status(
+                            "DISCORD_TOKEN is not configured in .env; you can still add server IDs manually below.",
+                            loading=False,
+                        )
+                except Exception:
+                    pass
+            return
+
+        if getattr(self, "_guild_fetch_in_flight", False):
+            return
+        self._guild_fetch_in_flight = True
+
+        dialog = getattr(self, "_discord_servers_dialog", None)
+        if notify_dialog and dialog is not None:
+            try:
+                if dialog.winfo_exists():
+                    dialog.set_status("Fetching BPMsworth's servers from Discord…", loading=True)
+            except Exception:
+                pass
+
+        def _worker():
+            error_msg = None
+            guilds = None
+            try:
+                guilds = fetch_discord_guilds_rest(DISCORD_TOKEN)
+            except Exception as exc:
+                error_msg = f"Could not fetch Discord servers: {exc}"
+
+            def _finish():
+                self._guild_fetch_in_flight = False
+                if guilds is not None:
+                    self._on_discord_guilds_updated(guilds)
+                dlg = getattr(self, "_discord_servers_dialog", None)
+                if dlg is not None:
+                    try:
+                        if dlg.winfo_exists():
+                            dlg.set_status(error_msg or "", loading=False)
+                            dlg.refresh_list()
+                    except Exception:
+                        pass
+
+            try:
+                self.root.after(0, _finish)
+            except Exception:
+                self._guild_fetch_in_flight = False
+
+        threading.Thread(target=_worker, daemon=True, name="discord-guild-fetch").start()
+
+    def _on_discord_servers_click(self):
+        existing = getattr(self, "_discord_servers_dialog", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except Exception:
+                self._discord_servers_dialog = None
+
+        def _on_dialog_close():
+            self._discord_servers_dialog = None
+            self._cursor_left_time = None
+
+        dialog = DiscordServersDialog(
+            self.root,
+            guild_settings=self.guild_settings,
+            colors=self.CONTROL_COLORS,
+            is_discord_enabled_fn=lambda: bool(self.discord_var.get()),
+            on_toggle=self._set_discord_guild_enabled,
+            on_set_all=self._set_all_discord_guilds_enabled,
+            on_remove_id=self._remove_discord_guild_id,
+            on_refresh=lambda: self._refresh_discord_guilds_async(notify_dialog=True),
+            on_close=_on_dialog_close,
+        )
+        self._discord_servers_dialog = dialog
+        self._cursor_left_time = None
+        self._refresh_discord_guilds_async(notify_dialog=True)
 
     def _on_sync_link_toggle(self, *args):
         if getattr(self, '_updating_sync_var', False): return
@@ -1282,19 +1910,24 @@ class HeartRateWidget:
             self._style_toggle(self.sync_link_checkbox, False, "Link device")
 
     def _on_pair_code_click(self):
-        current = load_or_create_token()
-        new_value = simpledialog.askstring(
-            "Pairing Code",
-            "This code must match on both devices.\n"
-            "Share it with the phone app, or paste the phone's code here to match it:",
-            initialvalue=current,
-            parent=self.root,
-        )
-        if new_value and new_value.strip() and new_value.strip() != current:
-            updated = save_token(new_value)
-            if sync_link_ref:
-                sync_link_ref.token = updated
-            messagebox.showinfo("Pairing Code", f"Pairing code set to: {updated}", parent=self.root)
+        self._popup_hold_count = getattr(self, "_popup_hold_count", 0) + 1
+        try:
+            current = load_or_create_token()
+            new_value = simpledialog.askstring(
+                "Pairing Code",
+                "This code must match on both devices.\n"
+                "Share it with the phone app, or paste the phone's code here to match it:",
+                initialvalue=current,
+                parent=self.root,
+            )
+            if new_value and new_value.strip() and new_value.strip() != current:
+                updated = save_token(new_value)
+                if sync_link_ref:
+                    sync_link_ref.token = updated
+                messagebox.showinfo("Pairing Code", f"Pairing code set to: {updated}", parent=self.root)
+        finally:
+            self._popup_hold_count = max(0, getattr(self, "_popup_hold_count", 1) - 1)
+            self._cursor_left_time = None
 
     def on_sync_role_change(self, role, peer_name):
         # #region agent log
@@ -1433,6 +2066,14 @@ class HeartRateWidget:
         if ready.is_set():
             self.keyboard_sync_checkbox.config(state=tk.NORMAL, cursor="hand2")
 
+    def _set_keyboard_sync_hint(self, text):
+        label = getattr(self, "keyboard_sync_status_label", None)
+        if label is not None:
+            try:
+                label.config(text=text)
+            except Exception:
+                pass
+
     def _render_keyboard_sync_off(self, label="Keyboard sync"):
         self._updating_keyboard_sync_var = True
         try:
@@ -1443,6 +2084,10 @@ class HeartRateWidget:
         self._last_requested_keyboard_color = None
         self._last_requested_keyboard_brightness = None
         self._last_keyboard_brightness_request_time = float("-inf")
+        if "blocked" in label.casefold():
+            self._set_keyboard_sync_hint("Lighting sync unavailable or blocked on this host")
+        else:
+            self._set_keyboard_sync_hint("Lighting sync off · uses Clevo OEM IPC when enabled")
 
     def _keyboard_sync_failure_message(self):
         fault = self.keyboard_sync.fault
@@ -1477,6 +2122,7 @@ class HeartRateWidget:
                 "Keyboard sync (on)",
             )
             self.keyboard_sync_checkbox.config(state=tk.NORMAL, cursor="hand2")
+            self._set_keyboard_sync_hint("Active · keyboard color and pulse follow live HR")
             self._last_requested_keyboard_color = None
             self._last_requested_keyboard_brightness = None
             self._last_keyboard_brightness_request_time = float("-inf")
@@ -1921,6 +2567,190 @@ class HeartRateWidget:
             self._drag_job = None
             self.root.geometry(f"+{self._drag_target_x}+{self._drag_target_y}")
 
+    def _on_canvas_double_click(self, event):
+        if event.widget is not self.canvas:
+            return
+        if not self.controls_visible:
+            if self._point_over_idle_text(event.x, event.y):
+                self._cursor_entered_time = None
+                self._show_controls()
+        else:
+            self._hide_controls()
+
+    def _build_context_menu(self):
+        c = self.CONTROL_COLORS
+        menu_opts = {
+            "tearoff": False,
+            "bg": c["surface"],
+            "fg": c["text"],
+            "activebackground": c["selected"],
+            "activeforeground": c["selected_text"],
+            "selectcolor": c["accent"],
+            "disabledforeground": c["muted"],
+            "font": ("Segoe UI", 9),
+            "bd": 0,
+            "relief": "flat",
+        }
+        menu = tk.Menu(self.root, **menu_opts)
+
+        if self.controls_visible:
+            menu.add_command(label="Hide Controls", command=self._hide_controls)
+            pin_var = tk.BooleanVar(value=bool(getattr(self, "controls_pinned", False)))
+            menu.add_checkbutton(
+                label="Pin Controls Open",
+                variable=pin_var,
+                command=self._on_pin_controls_click,
+            )
+            menu._pin_var = pin_var
+        else:
+            menu.add_command(label="Show Controls", command=self._show_controls)
+
+        menu.add_separator()
+        menu.add_checkbutton(label="Discord Bot", variable=self.discord_var)
+
+        servers_menu = tk.Menu(menu, **menu_opts)
+        entries = self.guild_settings.list_entries()
+        servers_menu._guild_vars = []
+        if entries:
+            for entry in entries:
+                var = tk.BooleanVar(value=entry.enabled)
+                servers_menu._guild_vars.append(var)
+                label = entry.name if entry.discovered else f"{entry.name} (saved ID)"
+                servers_menu.add_checkbutton(
+                    label=label,
+                    variable=var,
+                    command=lambda gid=entry.id, v=var: self._set_discord_guild_enabled(gid, bool(v.get())),
+                )
+            servers_menu.add_separator()
+            servers_menu.add_command(
+                label="Enable All Servers",
+                command=lambda: self._set_all_discord_guilds_enabled(True),
+            )
+            servers_menu.add_command(
+                label="Disable All Servers",
+                command=lambda: self._set_all_discord_guilds_enabled(False),
+            )
+        else:
+            servers_menu.add_command(label="No servers loaded yet", state=tk.DISABLED)
+        servers_menu.add_separator()
+        servers_menu.add_command(
+            label="Manage Discord Servers…",
+            command=self._on_discord_servers_click,
+        )
+        menu.add_cascade(label=self._discord_servers_button_text().rstrip("…"), menu=servers_menu)
+
+        menu.add_separator()
+        menu.add_checkbutton(label="Pulse Animation", variable=self.pulse_var)
+        menu.add_checkbutton(label="Heartbeat Sound", variable=self.heartbeat_sound_var)
+        menu.add_checkbutton(label="Always on Top", variable=self.topmost_var)
+        menu.add_separator()
+        menu.add_command(label="Exit", command=shutdown_bot)
+        menu._servers_menu = servers_menu
+        return menu
+
+    def _on_context_menu(self, event):
+        if not self.guild_settings.list_entries():
+            self._refresh_discord_guilds_async(notify_dialog=False)
+        old_menu = getattr(self, "_context_menu", None)
+        if old_menu is not None:
+            try:
+                old_menu.destroy()
+            except Exception:
+                pass
+        menu = self._build_context_menu()
+        self._context_menu = menu
+        self._popup_hold_count = getattr(self, "_popup_hold_count", 0) + 1
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+            self._popup_hold_count = max(0, getattr(self, "_popup_hold_count", 1) - 1)
+            self._cursor_left_time = None
+
+    def _hr_zone_info(self, bpm):
+        if bpm <= 0:
+            return ("○ WAITING FOR HR", 0.0, self.CONTROL_COLORS["secondary"])
+        sitting = bool(getattr(self, "new_threshold_var", None) and self.new_threshold_var.get())
+        if sitting:
+            low, mid, high = 58, 70, 100
+            bar_min, bar_max = 45.0, 120.0
+            if bpm < 58:
+                label = "● LOW / RESTING"
+            elif bpm <= 75:
+                label = "● SITTING · NORMAL"
+            elif bpm < 95:
+                label = "● ELEVATED"
+            else:
+                label = "● HIGH BPM"
+        else:
+            low, mid, high = 60, 100, 155
+            bar_min, bar_max = 45.0, 175.0
+            if bpm < low:
+                label = "● RESTING"
+            elif bpm <= mid:
+                label = "● NORMAL ZONE"
+            elif bpm < high:
+                label = "● ACTIVE ZONE"
+            else:
+                label = "● PEAK ZONE"
+        ratio = max(0.0, min(1.0, (float(bpm) - bar_min) / (bar_max - bar_min)))
+        return (label, ratio, self._cached_color if self._cached_color != "white" else self.CONTROL_COLORS["accent"])
+
+    def _header_status_caption(self):
+        if self.current_bpm > 0:
+            if sync_link_ref and sync_link_ref.role == ROLE_MIRROR:
+                peer = sync_link_ref.peer_name or "Peer"
+                return (f"● MIRROR · {peer}", self.CONTROL_COLORS["accent"])
+            if sync_link_ref and sync_link_ref.role == ROLE_HOST:
+                peer = sync_link_ref.peer_name or "Peer"
+                return (f"● HOST · {peer}", "#4ADE80")
+            return ("● LIVE · FITBIT", "#4ADE80")
+        caption = (self.status_text or "WAITING").strip().upper()
+        if len(caption) > 22:
+            caption = caption[:21] + "…"
+        return (f"○ {caption}", self.CONTROL_COLORS["secondary"])
+
+    def _update_center_telemetry_canvas(self, width=None, height=None):
+        if not hasattr(self, "_zone_bar_bg"):
+            return
+        if width is None or height is None:
+            width, height = self._cached_window_size
+        cx, cy = self._center_metric_anchor(width, height)
+
+        header_text, header_color = self._header_status_caption()
+        self.canvas.itemconfigure(self._header_status_text, text=header_text, fill=header_color)
+
+        zone_label, ratio, zone_color = self._hr_zone_info(self.current_bpm)
+        self.canvas.itemconfigure(self._zone_badge_text, text=zone_label, fill=zone_color)
+
+        bar_half = min(88, max(52, (width - 472) // 2 - 14))
+        bar_left = cx - bar_half
+        bar_right = cx + bar_half
+        bar_y = cy + 72
+        marker_x = bar_left + (bar_right - bar_left) * ratio
+        self.canvas.coords(self._zone_bar_bg, bar_left, bar_y, bar_right, bar_y)
+        self.canvas.coords(self._zone_bar_fill, bar_left, bar_y, max(bar_left, marker_x), bar_y)
+        self.canvas.itemconfigure(
+            self._zone_bar_fill,
+            fill=zone_color if self.current_bpm > 0 else self.CONTROL_COLORS["border"],
+        )
+        self.canvas.coords(
+            self._zone_bar_marker,
+            marker_x - 4,
+            bar_y - 4,
+            marker_x + 4,
+            bar_y + 4,
+        )
+        self.canvas.itemconfigure(
+            self._zone_bar_marker,
+            fill=self.CONTROL_COLORS["text"] if self.current_bpm > 0 else self.CONTROL_COLORS["muted"],
+        )
+        self.canvas.coords(self._center_summary_text, cx, cy + 96)
+        self.canvas.itemconfigure(self._center_summary_text, text=self._discord_status_summary())
+
     def on_enter(self, event):
         if not self.controls_visible:
             self._cursor_entered_time = (
@@ -2113,8 +2943,8 @@ class HeartRateWidget:
         if needs_redraw:
             # --- OPTIMIZATION: LAYOUT & FONT CACHING ---
             self._last_drawn_size = current_int_size
-            
-            font_tuple = ("Helvetica", current_int_size, "bold")
+
+            font_tuple = ("Segoe UI", current_int_size, "bold")
 
             if self.controls_visible and window_changed:
                 self._layout_hover_panel(*current_window_size)
@@ -2122,54 +2952,61 @@ class HeartRateWidget:
             text_str = f"{self.current_bpm} BPM" if self.current_bpm > 0 else self.status_text
             color = self._cached_color
 
-            cx, cy = current_window_size[0] // 2, current_window_size[1] // 2
-            if cx <= 1: cx, cy = 300, 150 
+            cx, cy = self._center_metric_anchor(*current_window_size)
+            if cx <= 1:
+                cx, cy = 350, 196
 
             # Update BPM item coords/font only if necessary
             if window_changed or font_changed:
-                thickness = 2
-                offsets = [(-thickness, 0), (thickness, 0), (0, -thickness), (0, thickness)]
-                for i, (dx, dy) in enumerate(offsets):
+                t = 2
+                offsets = [
+                    (-t, 0), (t, 0), (0, -t), (0, t),
+                    (-1, -1), (1, -1), (-1, 1), (1, 1),
+                ]
+                for i, (dx, dy) in enumerate(offsets[:len(self._bpm_outlines)]):
                     self.canvas.coords(self._bpm_outlines[i], cx + dx, cy + dy)
                     self.canvas.itemconfigure(self._bpm_outlines[i], font=font_tuple)
                 self.canvas.coords(self._bpm_text, cx, cy)
                 self.canvas.itemconfigure(self._bpm_text, font=font_tuple)
-            
+
             # Update BPM text/color if string/color changed
             if bpm_changed or status_changed:
-                for i in range(4):
-                    self.canvas.itemconfigure(self._bpm_outlines[i], text=text_str)
+                for item in self._bpm_outlines:
+                    self.canvas.itemconfigure(item, text=text_str)
                 self.canvas.itemconfigure(self._bpm_text, text=text_str)
             if color_changed:
                 self.canvas.itemconfigure(self._bpm_text, fill=color)
 
             # --- DRAW CURRENT TIME ---
             time_str = self._cached_time_str
-            time_y = cy - (self.base_font_size * 0.7) - 15
+            time_y = cy - (self.base_font_size * 0.72) - 18
             if window_changed:
                 for i, (dx, dy) in enumerate([(-1, 0), (1, 0), (0, -1), (0, 1)]):
                     self.canvas.coords(self._time_outlines[i], cx + dx, time_y + dy)
                 self.canvas.coords(self._time_text, cx, time_y)
-            
+
             if time_changed:
-                for i in range(4):
-                    self.canvas.itemconfigure(self._time_outlines[i], text=time_str)
+                for item in self._time_outlines:
+                    self.canvas.itemconfigure(item, text=time_str)
                 self.canvas.itemconfigure(self._time_text, text=time_str)
 
             # --- DRAW UPTIME ---
             hours = uptime_total_seconds // 3600
             minutes = (uptime_total_seconds % 3600) // 60
             uptime_str = f"\u0394 {hours}:{minutes:02d}"
-            uptime_y = cy + (self.base_font_size * 0.7) + 15
+            uptime_y = cy + (self.base_font_size * 0.72) + 16
             if window_changed:
                 for i, (dx, dy) in enumerate([(-1, 0), (1, 0), (0, -1), (0, 1)]):
                     self.canvas.coords(self._uptime_outlines[i], cx + dx, uptime_y + dy)
                 self.canvas.coords(self._uptime_text, cx, uptime_y)
-            
+
             if uptime_changed:
-                for i in range(4):
-                    self.canvas.itemconfigure(self._uptime_outlines[i], text=uptime_str)
+                for item in self._uptime_outlines:
+                    self.canvas.itemconfigure(item, text=uptime_str)
                 self.canvas.itemconfigure(self._uptime_text, text=uptime_str)
+
+            if bpm_changed or status_changed or color_changed or window_changed or controls_changed:
+                self._update_center_telemetry_canvas(*current_window_size)
 
         keyboard_is_animating = (
             self.current_bpm > 0
@@ -2593,14 +3430,35 @@ _background_ready = threading.Event()
 _keyboard_sync_shutdown_result = None
 sync_link_ref = None
 
-async def start_discord_bot():
+async def start_discord_bot(widget=None):
     global _bot_ref
-    if sync_link_ref and sync_link_ref.role == ROLE_MIRROR: return
-    if _bot_ref and not _bot_ref.is_closed(): return
+    if sync_link_ref and sync_link_ref.role == ROLE_MIRROR:
+        return
+    if _bot_ref and not _bot_ref.is_closed():
+        return
+
+    target_widget = widget if widget is not None else globals().get("app")
+    guild_settings = (
+        getattr(target_widget, "guild_settings", None)
+        or DiscordGuildSettings(DEFAULT_GUILD_SETTINGS_PATH)
+    )
+
+    def _on_guilds(guilds):
+        if _shutdown_initiated or target_widget is None:
+            return
+        root_ref = getattr(target_widget, "root", None)
+        if root_ref is not None:
+            root_ref.after(0, target_widget._on_discord_guilds_updated, guilds)
 
     if DISCORD_TOKEN and DISCORD_TOKEN != "YOUR_BOT_TOKEN_HERE":
         intents = discord.Intents.default()
-        bot = HeartRateBot(intents=intents)
+        bot = HeartRateBot(
+            intents=intents,
+            guild_settings=guild_settings,
+            on_guilds_updated=_on_guilds,
+        )
+        if target_widget is not None:
+            bot.current_bpm = getattr(target_widget, "current_bpm", 0)
         _bot_ref = bot
         print("Starting Discord bot...")
         try:
@@ -2609,6 +3467,20 @@ async def start_discord_bot():
             print(f"Discord bot disconnected: {e}")
         finally:
             _bot_ref = None
+
+async def _prefetch_discord_guilds(widget):
+    """Quietly discover BPMsworth's servers at startup without opening a gateway session."""
+    if not DISCORD_TOKEN or DISCORD_TOKEN == "YOUR_BOT_TOKEN_HERE":
+        return
+    if not hasattr(widget, "guild_settings") or not hasattr(widget, "_on_discord_guilds_updated"):
+        return
+    try:
+        guilds = await asyncio.to_thread(fetch_discord_guilds_rest, DISCORD_TOKEN)
+    except Exception as exc:
+        print(f"[discord guilds] Background server prefetch skipped: {exc}")
+        return
+    if not _shutdown_initiated and guilds:
+        widget.root.after(0, widget._on_discord_guilds_updated, guilds)
 
 def _on_sync_role_change(role, peer_name):
     if _shutdown_initiated:
@@ -2661,6 +3533,12 @@ async def main_async(app):
     # cancellable main wait and the shutdown event is guaranteed to exist.
     _background_ready.set()
 
+    # Best-effort REST lookup so Discord server menus show real server names
+    # even before the user turns the Discord bot toggle on.
+    prefetch_task = None
+    if DISCORD_TOKEN and DISCORD_TOKEN != "YOUR_BOT_TOKEN_HERE" and hasattr(app, "guild_settings"):
+        prefetch_task = asyncio.create_task(_prefetch_discord_guilds(app), name="discord-guild-prefetch")
+
     # Keep ownership of the BLE task here so shutdown can cancel and await it.
     # That lets BleakClient.__aexit__ release the Windows GATT session before
     # the process exits; os._exit() alone skips every async context cleanup.
@@ -2679,6 +3557,8 @@ async def main_async(app):
             except Exception as e:
                 print(f"BLE worker stopped unexpectedly: {type(e).__name__}: {e}")
     finally:
+        if prefetch_task is not None and not prefetch_task.done():
+            prefetch_task.cancel()
         shutdown_waiter.cancel()
         try:
             await shutdown_waiter
@@ -2758,18 +3638,83 @@ def create_tray_image():
 
 def setup_tray_icon(app):
     global _tray_icon_ref
+
+    def _restore_window():
+        app.root.deiconify()
+        app.root.lift()
+        app.root.focus_force()
+        app.root.attributes("-topmost", app.topmost_var.get())
+        app.root.after(100, app.animate)
+
     def on_toggle(icon, item):
         # Use state() to check if window is hidden (withdrawn) or visible
         state = app.root.state()
         if state == "withdrawn" or not app.root.winfo_viewable():
-            app.root.after(0, app.root.deiconify)
-            app.root.after(0, app.root.lift)
-            app.root.after(0, app.root.focus_force)
-            app.root.after(0, lambda: app.root.attributes("-topmost", app.topmost_var.get()))
-            # WAKE UP THE LOOP
-            app.root.after(100, app.animate)
+            app.root.after(0, _restore_window)
         else:
             app.root.after(0, app.root.withdraw)
+
+    def on_show_controls(icon, item):
+        def _open():
+            if app.root.state() == "withdrawn" or not app.root.winfo_viewable():
+                _restore_window()
+            app._show_controls()
+        app.root.after(0, _open)
+
+    def on_toggle_discord(icon, item):
+        app.root.after(0, lambda: app.discord_var.set(not app.discord_var.get()))
+
+    def on_toggle_sound(icon, item):
+        app.root.after(0, lambda: app.heartbeat_sound_var.set(not app.heartbeat_sound_var.get()))
+
+    def on_toggle_topmost(icon, item):
+        app.root.after(0, lambda: app.topmost_var.set(not app.topmost_var.get()))
+
+    def on_manage_servers(icon, item):
+        def _open():
+            if app.root.state() == "withdrawn" or not app.root.winfo_viewable():
+                _restore_window()
+            app._on_discord_servers_click()
+        app.root.after(0, _open)
+
+    def _build_servers_submenu():
+        items = []
+        entries = app.guild_settings.list_entries()
+        if entries:
+            for entry in entries:
+                gid = entry.id
+                label = entry.name if entry.discovered else f"{entry.name} (saved ID)"
+                items.append(
+                    pystray.MenuItem(
+                        label,
+                        lambda _icon, _item, g=gid: app.root.after(
+                            0,
+                            lambda g_id=g: app._set_discord_guild_enabled(
+                                g_id,
+                                not app.guild_settings.is_enabled(g_id),
+                            ),
+                        ),
+                        checked=lambda _item, g=gid: app.guild_settings.is_enabled(g),
+                    )
+                )
+            items.append(pystray.Menu.SEPARATOR)
+            items.append(
+                pystray.MenuItem(
+                    "Enable All Servers",
+                    lambda _icon, _item: app.root.after(0, lambda: app._set_all_discord_guilds_enabled(True)),
+                )
+            )
+            items.append(
+                pystray.MenuItem(
+                    "Disable All Servers",
+                    lambda _icon, _item: app.root.after(0, lambda: app._set_all_discord_guilds_enabled(False)),
+                )
+            )
+        else:
+            items.append(pystray.MenuItem("No servers loaded yet", lambda _i, _it: None, enabled=False))
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem("Configure Discord Servers…", on_manage_servers))
+        return items
 
     def on_exit(icon, item):
         icon.stop()
@@ -2778,12 +3723,32 @@ def setup_tray_icon(app):
     image = create_tray_image()
     menu = pystray.Menu(
         pystray.MenuItem("Toggle Widget", on_toggle, default=True),
-        pystray.MenuItem("Exit", on_exit)
+        pystray.MenuItem("Show Controls", on_show_controls),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(
+            "Discord Bot",
+            on_toggle_discord,
+            checked=lambda _item: bool(app.discord_var.get()),
+        ),
+        pystray.MenuItem("Discord Servers", pystray.Menu(_build_servers_submenu)),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(
+            "Heartbeat Sound",
+            on_toggle_sound,
+            checked=lambda _item: bool(app.heartbeat_sound_var.get()),
+        ),
+        pystray.MenuItem(
+            "Always on Top",
+            on_toggle_topmost,
+            checked=lambda _item: bool(app.topmost_var.get()),
+        ),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Exit", on_exit),
     )
-    
+
     icon = pystray.Icon("HR Widget", image, "Live HR Widget", menu, action=on_toggle)
     _tray_icon_ref = icon
-    
+
     tray_thread = threading.Thread(target=icon.run, daemon=True)
     tray_thread.start()
 
@@ -2859,7 +3824,15 @@ async def _close_discord():
     if _bot_ref and not _bot_ref.is_closed():
         async def _reset_nick(guild):
             try:
-                await guild.me.edit(nick="BPMsworth")
+                gid = str(guild.id)
+                touched = gid in getattr(_bot_ref, "_last_sent_nick_by_guild", {})
+                current_nick = getattr(getattr(guild, "me", None), "nick", None)
+                enabled = _bot_ref.guild_settings.is_enabled(gid) if hasattr(_bot_ref, "guild_settings") else True
+                if not touched and not enabled and current_nick in (None, DEFAULT_NICKNAME):
+                    return
+                await guild.me.edit(nick=DEFAULT_NICKNAME)
+                if hasattr(_bot_ref, "_last_sent_nick_by_guild"):
+                    _bot_ref._last_sent_nick_by_guild[gid] = DEFAULT_NICKNAME
             except Exception:
                 pass
         # If we're MIRRORing, we never wrote the nickname in the first place
