@@ -3816,7 +3816,19 @@ def setup_tray_icon(app):
     tray_thread = threading.Thread(target=icon.run, daemon=True)
     tray_thread.start()
 
-def shutdown_bot():
+SHUTDOWN_WORKER_TIMEOUT_SECONDS = 20.0
+SHUTDOWN_POLL_MS = 100
+
+
+def shutdown_bot(wait_in_tk=True):
+    """Drain the background worker, then exit through the broker safety gate.
+
+    ``wait_in_tk`` must stay True whenever Tk's mainloop is running (Exit
+    button, window close, tray, Ctrl+C handler). The worker marshals Tk calls
+    such as ``root.after()`` (one per heart-rate packet) onto the Tk thread, so
+    blocking that thread while waiting for the worker deadlocks both until the
+    timeout. Only callers after mainloop has returned may wait synchronously.
+    """
     global _shutdown_initiated
     if _shutdown_initiated: return
     _shutdown_initiated = True
@@ -3844,14 +3856,40 @@ def shutdown_bot():
     # process. This is what releases the old Windows GATT session so a newly
     # launched widget can attach to the same HR-on-equipment session.
     loop = _loop_ref
-    background_quiescent = True
-    if loop and loop.is_running():
-        if _shutdown_event is not None:
-            loop.call_soon_threadsafe(_shutdown_event.set)
-        background_quiescent = _background_stopped.wait(timeout=20.0)
-        if not background_quiescent:
-            print("Async shutdown timed out; evaluating the keyboard broker safety gate.")
+    if not (loop and loop.is_running()):
+        _finish_shutdown(background_quiescent=True)
+        return
+    if _shutdown_event is not None:
+        loop.call_soon_threadsafe(_shutdown_event.set)
+    deadline = time.monotonic() + SHUTDOWN_WORKER_TIMEOUT_SECONDS
+    if wait_in_tk:
+        _poll_background_stop(deadline)
+    else:
+        _finish_shutdown(_background_stopped.wait(timeout=SHUTDOWN_WORKER_TIMEOUT_SECONDS))
 
+
+def _poll_background_stop(deadline):
+    """Wait for the worker without blocking Tk, so its Tk calls keep draining."""
+    if _background_stopped.is_set():
+        _finish_shutdown(background_quiescent=True)
+        return
+    if time.monotonic() >= deadline:
+        _finish_shutdown(background_quiescent=False)
+        return
+    try:
+        root.after(SHUTDOWN_POLL_MS, _poll_background_stop, deadline)
+    except Exception:
+        # Tk is unavailable, so nothing can be marshalled onto it any more.
+        remaining = max(0.0, deadline - time.monotonic())
+        _finish_shutdown(_background_stopped.wait(timeout=remaining))
+
+
+def _finish_shutdown(background_quiescent):
+    global _shutdown_initiated
+    if not background_quiescent:
+        print("Async shutdown timed out; evaluating the keyboard broker safety gate.")
+
+    widget = globals().get("app")
     keyboard_sync = getattr(widget, "keyboard_sync", None)
     broker_stopped = (
         keyboard_sync is None or keyboard_sync.broker_stop_confirmed
@@ -3953,6 +3991,7 @@ if __name__ == "__main__":
     try:
         root.mainloop()
     except KeyboardInterrupt:
-        shutdown_bot()
-        
-    shutdown_bot()
+        shutdown_bot(wait_in_tk=False)
+
+    # mainloop has returned, so a synchronous wait cannot starve Tk callbacks.
+    shutdown_bot(wait_in_tk=False)
