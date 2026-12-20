@@ -487,7 +487,7 @@ class HeartRateWidget:
         self.sync_link_var = tk.BooleanVar(value=False)
         self.sync_link_var.trace_add("write", self._on_sync_link_toggle)
         self.sync_link_checkbox = self._create_toggle(self.sync_link_var, "Link device")
-        ToolTip(self.sync_link_checkbox, "Link with the phone app to share this Fitbit's heart rate over your local network")
+        ToolTip(self.sync_link_checkbox, "Link with the phone app over Wi-Fi/LAN or Tailscale to share Fitbit heart rate")
 
         self.pair_code_button = self._create_action_button(
             "Pair code…",
@@ -1943,11 +1943,31 @@ class HeartRateWidget:
         is_on = self.sync_link_var.get()
         if is_on:
             if sync_link_ref and _loop_ref:
-                asyncio.run_coroutine_threadsafe(sync_link_ref.request_link(), _loop_ref)
+                _loop_ref.call_soon_threadsafe(sync_link_ref.request_link, True)
+            self._style_toggle(self.sync_link_checkbox, True, "Linking…")
         else:
             if sync_link_ref and _loop_ref:
                 asyncio.run_coroutine_threadsafe(sync_link_ref.disconnect(), _loop_ref)
             self._style_toggle(self.sync_link_checkbox, False, "Link device")
+
+    def _on_manual_link_click(self):
+        self._popup_hold_count = getattr(self, "_popup_hold_count", 0) + 1
+        try:
+            host = simpledialog.askstring(
+                "Link Device by IP / Hostname",
+                "Enter the phone's Wi-Fi IP, Tailscale IP (100.x.x.x), or MagicDNS hostname:",
+                parent=self.root,
+            )
+            if host and host.strip():
+                self._updating_sync_var = True
+                self.sync_link_var.set(True)
+                self._updating_sync_var = False
+                self._style_toggle(self.sync_link_checkbox, True, "Linking…")
+                if sync_link_ref and _loop_ref:
+                    _loop_ref.call_soon_threadsafe(sync_link_ref.connect_manual, host.strip())
+        finally:
+            self._popup_hold_count = max(0, getattr(self, "_popup_hold_count", 1) - 1)
+            self._cursor_left_time = None
 
     def _on_pair_code_click(self):
         self._popup_hold_count = getattr(self, "_popup_hold_count", 0) + 1
@@ -1998,16 +2018,22 @@ class HeartRateWidget:
             self._syncing_discord = False
         if role == ROLE_HOST:
             label = f"Sharing → {peer_name}"
+            is_on = True
         elif role == ROLE_MIRROR:
             label = f"Mirroring ← {peer_name}"
+            is_on = True
         elif peer_name:
             label = f"Linked: {peer_name}"
+            is_on = True
+        elif sync_link_ref and getattr(sync_link_ref, "reconnect_enabled", False):
+            label = "Linking…"
+            is_on = True
         else:
             label = "Link device"
-            self._updating_sync_var = True
-            self.sync_link_var.set(False)
-            self._updating_sync_var = False
-        is_on = role != ROLE_UNLINKED
+            is_on = False
+        self._updating_sync_var = True
+        self.sync_link_var.set(is_on)
+        self._updating_sync_var = False
         self._style_toggle(self.sync_link_checkbox, is_on, label)
 
     def on_sync_status(self, text):
@@ -2680,6 +2706,9 @@ class HeartRateWidget:
         menu.add_cascade(label=self._discord_servers_button_text().rstrip("…"), menu=servers_menu)
 
         menu.add_separator()
+        menu.add_checkbutton(label="Link Device", variable=self.sync_link_var)
+        menu.add_command(label="Link by IP / Hostname…", command=self._on_manual_link_click)
+        menu.add_separator()
         menu.add_checkbutton(label="Pulse Animation", variable=self.pulse_var)
         menu.add_checkbutton(label="Heartbeat Sound", variable=self.heartbeat_sound_var)
         menu.add_checkbutton(label="Always on Top", variable=self.topmost_var)
@@ -3317,95 +3346,94 @@ async def scan_and_connect(app):
                 if sync_link_ref and sync_link_ref.role == ROLE_MIRROR:
                     drop_reason = "role-mirror"
                     print("Role changed to MIRROR during connection; dropping BLE.")
-                    break
+                else:
+                    # --- AUTOMATED BACKGROUND PAIRING (WINRT) ---
+                    # Windows 11 normally pops up an "Add a device -> Allow" notification when
+                    # pairing implicitly. To automate this and suppress the UI, we intercept the
+                    # WinRT custom pairing events and automatically accept them in the background.
+                    try:
+                        from bleak.backends.winrt.client import BleakClientWinRT
+                        from winrt.windows.devices.enumeration import DeviceInformation, DevicePairingKinds
 
-                # --- AUTOMATED BACKGROUND PAIRING (WINRT) ---
-                # Windows 11 normally pops up an "Add a device -> Allow" notification when
-                # pairing implicitly. To automate this and suppress the UI, we intercept the
-                # WinRT custom pairing events and automatically accept them in the background.
-                try:
-                    from bleak.backends.winrt.client import BleakClientWinRT
-                    from winrt.windows.devices.enumeration import DeviceInformation, DevicePairingKinds
-
-                    if isinstance(client._backend, BleakClientWinRT):
-                        # Get fresh device info
-                        dev_info = await DeviceInformation.create_from_id_async(
-                            client._backend._requester.device_information.id
-                        )
-
-                        if not dev_info.pairing.is_paired:
-                            app.root.after(0, app.update_data, "Auto-Pairing...")
-                            print("Auto-accepting pairing request in background...")
-
-                            custom_pairing = dev_info.pairing.custom
-
-                            # Automatically accept any pairing prompt without UI
-                            def pairing_handler(sender, args):
-                                print(f"Intercepted pairing prompt ({args.pairing_kind.name}), auto-accepting...")
-                                args.accept()
-
-                            token = custom_pairing.add_pairing_requested(pairing_handler)
-                            try:
-                                # Trigger Just Works pairing (CONFIRM_ONLY)
-                                await custom_pairing.pair_async(DevicePairingKinds.CONFIRM_ONLY)
-                            finally:
-                                custom_pairing.remove_pairing_requested(token)
-
-                            print("Background pairing complete.")
-                except Exception as e:
-                    print(f"Auto-pairing note (non-fatal): {e}")
-
-                try:
-                    await client.start_notify(HR_MEASUREMENT_UUID, lambda s, d: hr_handler(s, d, app))
-
-                    print("HR Stream Authorized & Active!")
-                    app.root.after(0, app.update_data, "-- BPM")
-                    minimize_console()
-                    if sync_link_ref:
-                        sync_link_ref.notify_fitbit_state(True)
-
-                    connected_at = time.perf_counter()
-                    next_watch = connected_at + 15.0
-                    while client.is_connected:
-                        await asyncio.sleep(1)
-                        if sync_link_ref and sync_link_ref.role == ROLE_MIRROR:
-                            # Release the old local GATT when the peer wins host
-                            # ownership; ignoring its readings alone retains BLE.
-                            drop_reason = "role-mirror"
-                            break
-                        # #region agent log
-                        now_m = time.perf_counter()
-                        if now_m >= next_watch:
-                            next_watch = now_m + 15.0
-                            since_hr = (
-                                None
-                                if _agent_last_hr_monotonic is None
-                                else round(now_m - _agent_last_hr_monotonic, 3)
+                        if isinstance(client._backend, BleakClientWinRT):
+                            # Get fresh device info
+                            dev_info = await DeviceInformation.create_from_id_async(
+                                client._backend._requester.device_information.id
                             )
-                            _agent_log(
-                                "hr_widget.py:scan_and_connect",
-                                "ble link watch",
-                                {
-                                    "connected_s": round(now_m - connected_at, 1),
-                                    "since_hr_s": since_hr,
-                                    "is_connected": bool(client.is_connected),
-                                    "disconnect_callback": disconnect_seen,
-                                    "bpm": app.current_bpm,
-                                    "role": sync_link_ref.role if sync_link_ref else None,
-                                    "kb_state": str(app.keyboard_sync.state),
-                                    "kb_enabled": bool(app.keyboard_sync.enabled),
-                                    "brightness_in_flight": app._keyboard_brightness_request_future is not None,
-                                    "last_level": app._last_requested_keyboard_brightness,
-                                    "status": app.status_text,
-                                },
-                                "A",
-                            )
-                        # #endregion
 
-                except Exception as e:
-                    notify_error = f"{type(e).__name__}: {e}"
-                    print(f"Request rejected: {e}")
-                    pass
+                            if not dev_info.pairing.is_paired:
+                                app.root.after(0, app.update_data, "Auto-Pairing...")
+                                print("Auto-accepting pairing request in background...")
+
+                                custom_pairing = dev_info.pairing.custom
+
+                                # Automatically accept any pairing prompt without UI
+                                def pairing_handler(sender, args):
+                                    print(f"Intercepted pairing prompt ({args.pairing_kind.name}), auto-accepting...")
+                                    args.accept()
+
+                                token = custom_pairing.add_pairing_requested(pairing_handler)
+                                try:
+                                    # Trigger Just Works pairing (CONFIRM_ONLY)
+                                    await custom_pairing.pair_async(DevicePairingKinds.CONFIRM_ONLY)
+                                finally:
+                                    custom_pairing.remove_pairing_requested(token)
+
+                                print("Background pairing complete.")
+                    except Exception as e:
+                        print(f"Auto-pairing note (non-fatal): {e}")
+
+                    try:
+                        await client.start_notify(HR_MEASUREMENT_UUID, lambda s, d: hr_handler(s, d, app))
+
+                        print("HR Stream Authorized & Active!")
+                        app.root.after(0, app.update_data, "-- BPM")
+                        minimize_console()
+                        if sync_link_ref:
+                            sync_link_ref.notify_fitbit_state(True)
+
+                        connected_at = time.perf_counter()
+                        next_watch = connected_at + 15.0
+                        while client.is_connected:
+                            await asyncio.sleep(1)
+                            if sync_link_ref and sync_link_ref.role == ROLE_MIRROR:
+                                # Release the old local GATT when the peer wins host
+                                # ownership; ignoring its readings alone retains BLE.
+                                drop_reason = "role-mirror"
+                                break
+                            # #region agent log
+                            now_m = time.perf_counter()
+                            if now_m >= next_watch:
+                                next_watch = now_m + 15.0
+                                since_hr = (
+                                    None
+                                    if _agent_last_hr_monotonic is None
+                                    else round(now_m - _agent_last_hr_monotonic, 3)
+                                )
+                                _agent_log(
+                                    "hr_widget.py:scan_and_connect",
+                                    "ble link watch",
+                                    {
+                                        "connected_s": round(now_m - connected_at, 1),
+                                        "since_hr_s": since_hr,
+                                        "is_connected": bool(client.is_connected),
+                                        "disconnect_callback": disconnect_seen,
+                                        "bpm": app.current_bpm,
+                                        "role": sync_link_ref.role if sync_link_ref else None,
+                                        "kb_state": str(app.keyboard_sync.state),
+                                        "kb_enabled": bool(app.keyboard_sync.enabled),
+                                        "brightness_in_flight": app._keyboard_brightness_request_future is not None,
+                                        "last_level": app._last_requested_keyboard_brightness,
+                                        "status": app.status_text,
+                                    },
+                                    "A",
+                                )
+                            # #endregion
+
+                    except Exception as e:
+                        notify_error = f"{type(e).__name__}: {e}"
+                        print(f"Request rejected: {e}")
+                        pass
 
             # Once the connection drops:
             session_ended_at = time.perf_counter()

@@ -350,7 +350,7 @@ class HeartRateService : Service() {
         handler.post(phaseRunnable)
     }
 
-    fun requestSyncLink() = syncLink?.requestLink()
+    fun requestSyncLink(force: Boolean = false) = syncLink?.requestLink(force = force)
     val isSyncLinked: Boolean get() = syncLink?.isLinked == true
     val syncPeerName: String? get() = syncLink?.linkedPeerName
     fun connectManualSyncLink(host: String) = syncLink?.connectManual(host)

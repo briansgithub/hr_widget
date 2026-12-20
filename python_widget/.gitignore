@@ -6,6 +6,7 @@ launch_hr.bat
 /archive - code
 launch_hr.bat - Shortcut.lnk
 sync_token.txt
+sync_peers.json
 guild_settings.json
 guild_settings.meta.json
 clevo_broker/build/

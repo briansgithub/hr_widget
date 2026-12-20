@@ -266,7 +266,7 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             if (!svc.isSyncLinked) {
-                svc.requestSyncLink()
+                svc.requestSyncLink(force = true)
             } else {
                 svc.disconnectSyncLink()
             }
@@ -280,15 +280,15 @@ class MainActivity : AppCompatActivity() {
             val lastIp = prefs.getString("last_sync_ip", "")
 
             val input = android.widget.EditText(this).apply {
-                hint = "192.168.1.XX"
+                hint = "10.33.33.XX, 100.x.x.x, or machine1.ts.net"
                 if (!lastIp.isNullOrEmpty()) {
                     setText(lastIp)
                     setSelection(lastIp.length)
                 }
             }
             android.app.AlertDialog.Builder(this)
-                .setTitle("Manual Link (IP)")
-                .setMessage("Enter the laptop's IP address (shown in the widget's console log) to link directly without mDNS.")
+                .setTitle("Manual Link (IP / Hostname)")
+                .setMessage("Enter the laptop's Wi-Fi IP, Tailscale IP (100.x.x.x), or MagicDNS hostname to link directly.")
                 .setView(input)
                 .setPositiveButton("Link") { _, _ ->
                     val host = input.text.toString().trim()
