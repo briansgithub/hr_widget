@@ -39,11 +39,25 @@ from discord_guilds import (
     fetch_discord_guilds_rest,
 )
 from ui_components import DiscordServersDialog, ModernSlider
+from windows_shell import (
+    APP_DISPLAY_NAME,
+    APP_USER_MODEL_ID,
+    SingleInstanceGuard,
+    build_relaunch_command,
+    configure_taskbar_window,
+    get_top_level_hwnd,
+    is_window_foreground,
+    is_window_minimized,
+    minimize_window_async,
+    resolve_app_icon_path,
+    restore_window_async,
+    set_process_app_user_model_id,
+)
 
 # Load token from .env file
 load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-ICON_PATH = r"H:\Desktop\widgets\@icons\ico_desktop\mobile_BPMsworth_semibot.ico"
+ICON_PATH = str(resolve_app_icon_path())
 HEARTBEAT_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 DEFAULT_HEARTBEAT_SOUND_PRESET = "Clear Stethoscope"
 HEARTBEAT_SOUND_PRESETS = {
@@ -626,6 +640,8 @@ class HeartRateWidget:
         # --- EVENT CACHING ---
         self._cached_window_size = (self.CONTROL_MIN_WIDTH, self.CONTROL_MIN_HEIGHT)
         self.root.bind("<Configure>", self._on_configure)
+        self.root.bind("<Map>", self._on_window_map)
+        self.root.bind("<Unmap>", self._on_window_unmap)
         self._last_hover_poll = 0
 
         # --- PERSISTENT CANVAS ITEMS (created once, updated in-place via itemconfigure) ---
@@ -1339,31 +1355,133 @@ class HeartRateWidget:
             self._show_controls()
             self._cursor_entered_time = None
 
+    def _get_window_hwnd(self):
+        return get_top_level_hwnd(self.root)
+
     def _force_taskbar_icon(self):
-        """Force the borderless window to appear on the taskbar and disable minimize."""
-        GWL_EXSTYLE = -20
-        GWL_STYLE = -16
-        WS_EX_APPWINDOW = 0x00040000
-        WS_EX_TOOLWINDOW = 0x00000080
-        WS_MINIMIZEBOX = 0x00020000
-        SWP_FRAMECHANGED = 0x0020
-        SWP_NOMOVE = 0x0002
-        SWP_NOSIZE = 0x0001
-        SWP_NOZORDER = 0x0004
-        hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
-        # Force taskbar icon
-        ex_style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        ex_style = (ex_style | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
-        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style)
-        # Remove minimize button
-        style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_STYLE)
-        style = style & ~WS_MINIMIZEBOX
-        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_STYLE, style)
-        # Apply style changes without withdraw/deiconify (avoids popping back up)
-        ctypes.windll.user32.SetWindowPos(
-            hwnd, 0, 0, 0, 0, 0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
+        """Configure the borderless window for normal Windows taskbar behavior."""
+        hwnd = self._get_window_hwnd()
+        if not hwnd:
+            return
+        configure_taskbar_window(
+            hwnd,
+            aumid=APP_USER_MODEL_ID,
+            relaunch_command=build_relaunch_command(Path(__file__).resolve()),
+            display_name=APP_DISPLAY_NAME,
+            icon_path=resolve_app_icon_path(),
         )
+
+    def is_window_minimized_or_hidden(self):
+        """Return True when the widget is withdrawn, iconic/minimized, or unviewable."""
+        state_fn = getattr(self.root, "state", None)
+        if callable(state_fn):
+            try:
+                if state_fn() in ("withdrawn", "iconic"):
+                    return True
+            except Exception:
+                pass
+        hwnd = self._get_window_hwnd()
+        if hwnd and is_window_minimized(hwnd):
+            return True
+        viewable_fn = getattr(self.root, "winfo_viewable", None)
+        if callable(viewable_fn):
+            try:
+                if not viewable_fn():
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def minimize_window(self):
+        """Minimize the widget while keeping its taskbar icon active."""
+        if getattr(self, "controls_visible", False):
+            self._hide_controls()
+        animate_job = getattr(self, "_animate_job", None)
+        if animate_job:
+            try:
+                self.root.after_cancel(animate_job)
+            except Exception:
+                pass
+            self._animate_job = None
+        if os.name == "nt":
+            hwnd = self._get_window_hwnd()
+            if hwnd and minimize_window_async(hwnd):
+                return
+        iconify_fn = getattr(self.root, "iconify", None)
+        if callable(iconify_fn):
+            iconify_fn()
+
+    def restore_window(self):
+        """Restore the widget from minimized/hidden state and bring it into focus."""
+        state_fn = getattr(self.root, "state", None)
+        if callable(state_fn):
+            try:
+                if state_fn() == "withdrawn":
+                    self.root.deiconify()
+            except Exception:
+                pass
+        if os.name == "nt":
+            hwnd = self._get_window_hwnd()
+            if hwnd:
+                restore_window_async(hwnd)
+        for method_name in ("lift", "focus_force"):
+            fn = getattr(self.root, method_name, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+        if hasattr(self, "topmost_var"):
+            try:
+                self.root.attributes("-topmost", self.topmost_var.get())
+            except Exception:
+                pass
+        self._cursor_entered_time = None
+        self._cursor_left_time = None
+        if hasattr(self.root, "after"):
+            self.root.after(0, self.animate)
+        else:
+            self.animate()
+
+    def toggle_window_visibility(self):
+        """Toggle between minimized and visible/focused states (Tk main thread)."""
+        if self.is_window_minimized_or_hidden():
+            self.restore_window()
+        else:
+            self.minimize_window()
+
+    def handle_relaunch_activation(self):
+        """Handle a second-instance launch like clicking a normal pinned taskbar app."""
+        if self.is_window_minimized_or_hidden():
+            self.restore_window()
+            return
+        if os.name == "nt" and is_window_foreground(self._get_window_hwnd()):
+            self.minimize_window()
+            return
+        self.restore_window()
+
+    def _on_window_unmap(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self.root:
+            return
+        animate_job = getattr(self, "_animate_job", None)
+        if animate_job:
+            try:
+                self.root.after_cancel(animate_job)
+            except Exception:
+                pass
+            self._animate_job = None
+
+    def _on_window_map(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self.root:
+            return
+        if hasattr(self, "topmost_var"):
+            try:
+                self.root.attributes("-topmost", self.topmost_var.get())
+            except Exception:
+                pass
+        self._cursor_entered_time = None
+        self._cursor_left_time = None
+        self.animate()
 
     def _style_toggle(self, button, is_on, label):
         """Update a toggle button's appearance based on its on/off state."""
@@ -2885,9 +3003,9 @@ class HeartRateWidget:
         return "#ff0000" 
 
     def animate(self):
-        # --- OPTIMIZATION: HALT WHEN HIDDEN ---
-        # If the window is withdrawn (in tray), stop the loop entirely to save all idle resources.
-        if self.root.state() == "withdrawn":
+        # --- OPTIMIZATION: HALT WHEN HIDDEN OR MINIMIZED ---
+        # If the window is minimized or withdrawn, stop the loop entirely to save idle resources.
+        if self.is_window_minimized_or_hidden():
             self._animate_job = None
             return
 
@@ -2913,8 +3031,9 @@ class HeartRateWidget:
         if self.topmost_var.get() and (current_time - self._last_topmost_enforce >= 5.0):
             self._last_topmost_enforce = current_time
             try:
-                HWND = ctypes.windll.user32.GetParent(self.root.winfo_id())
-                ctypes.windll.user32.SetWindowPos(HWND, -1, 0, 0, 0, 0, 0x0013)
+                hwnd = self._get_window_hwnd()
+                if hwnd:
+                    ctypes.windll.user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0013)
             except Exception:
                 pass
 
@@ -3127,7 +3246,7 @@ class HeartRateWidget:
 
         # --- OPTIMIZATION: REACTIVE WAKE-UP ---
         # If the animation loop is idling or stopped, wake it up immediately for a snappy update.
-        if self.root.state() != "withdrawn":
+        if not self.is_window_minimized_or_hidden():
             self.animate()
 
     def update_status_if_idle(self, status):
@@ -3718,38 +3837,31 @@ def start_background_thread(app):
 
 # --- TRAY ICON LOGIC ---
 _tray_icon_ref = None
+_single_instance_guard = None
+
 
 def create_tray_image():
+    icon_path = resolve_app_icon_path()
     try:
-        return Image.open(ICON_PATH)
+        with Image.open(icon_path) as loaded:
+            return loaded.convert("RGBA")
     except Exception:
-        image = Image.new('RGB', (64, 64), color=(0, 0, 0))
+        image = Image.new("RGBA", (64, 64), color=(0, 0, 0, 255))
         dc = ImageDraw.Draw(image)
-        dc.ellipse((8, 8, 56, 56), fill=(255, 0, 0))
+        dc.ellipse((8, 8, 56, 56), fill=(255, 0, 0, 255))
         return image
+
 
 def setup_tray_icon(app):
     global _tray_icon_ref
 
-    def _restore_window():
-        app.root.deiconify()
-        app.root.lift()
-        app.root.focus_force()
-        app.root.attributes("-topmost", app.topmost_var.get())
-        app.root.after(100, app.animate)
-
     def on_toggle(icon, item):
-        # Use state() to check if window is hidden (withdrawn) or visible
-        state = app.root.state()
-        if state == "withdrawn" or not app.root.winfo_viewable():
-            app.root.after(0, _restore_window)
-        else:
-            app.root.after(0, app.root.withdraw)
+        app.root.after(0, app.toggle_window_visibility)
 
     def on_show_controls(icon, item):
         def _open():
-            if app.root.state() == "withdrawn" or not app.root.winfo_viewable():
-                _restore_window()
+            if app.is_window_minimized_or_hidden():
+                app.restore_window()
             app._show_controls()
         app.root.after(0, _open)
 
@@ -3764,8 +3876,8 @@ def setup_tray_icon(app):
 
     def on_manage_servers(icon, item):
         def _open():
-            if app.root.state() == "withdrawn" or not app.root.winfo_viewable():
-                _restore_window()
+            if app.is_window_minimized_or_hidden():
+                app.restore_window()
             app._on_discord_servers_click()
         app.root.after(0, _open)
 
@@ -3814,7 +3926,7 @@ def setup_tray_icon(app):
 
     image = create_tray_image()
     menu = pystray.Menu(
-        pystray.MenuItem("Toggle Widget", on_toggle, default=True),
+        pystray.MenuItem("Show / Minimize Widget", on_toggle, default=True),
         pystray.MenuItem("Show Controls", on_show_controls),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(
@@ -3838,14 +3950,14 @@ def setup_tray_icon(app):
         pystray.MenuItem("Exit", on_exit),
     )
 
-    icon = pystray.Icon("HR Widget", image, "Live HR Widget", menu, action=on_toggle)
+    icon = pystray.Icon("HR Widget", image, APP_DISPLAY_NAME, menu, action=on_toggle)
     _tray_icon_ref = icon
 
     tray_thread = threading.Thread(target=icon.run, daemon=True)
     tray_thread.start()
 
 def shutdown_bot():
-    global _shutdown_initiated
+    global _shutdown_initiated, _single_instance_guard
     if _shutdown_initiated: return
     _shutdown_initiated = True
     _shutdown_requested.set()
@@ -3908,6 +4020,13 @@ def shutdown_bot():
         _shutdown_initiated = False
         return
 
+    if _single_instance_guard is not None:
+        try:
+            _single_instance_guard.close()
+        except Exception:
+            pass
+        _single_instance_guard = None
+
     # The async owner has now drained keyboard sync (or bounded its shutdown)
     # before the hard process exit used by this long-running tray application.
     os._exit(0)
@@ -3946,33 +4065,48 @@ def signal_handler(sig, frame):
     shutdown_bot()
 
 if __name__ == "__main__":
+    # Tell Windows this is a distinct app so the taskbar groups with the pinned shortcut and uses the BPMsworth icon.
+    if os.name == "nt":
+        set_process_app_user_model_id(APP_USER_MODEL_ID)
+
+    _single_instance_guard = SingleInstanceGuard()
+    if not _single_instance_guard.acquire_or_signal():
+        sys.exit(0)
+
     experimental_clevo_ipc = "--disable-experimental-clevo-ipc" not in sys.argv[1:]
     keyboard_sync_default_on = (
         experimental_clevo_ipc and "--keyboard-sync-off" not in sys.argv[1:]
     )
     setup_profiling()
     signal.signal(signal.SIGINT, signal_handler)
-    
-    # Tell Windows this is a distinct app to ensure the taskbar uses the custom icon instead of python.exe
-    if os.name == 'nt':
-        myappid = 'bellsworth.hr_widget.1.0'
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
-        
+
     root = tk.Tk()
-    
+
     # Set the window and taskbar icon
+    icon_path = resolve_app_icon_path()
     try:
-        root.iconbitmap(ICON_PATH)
+        if icon_path.suffix.lower() == ".ico" and icon_path.is_file():
+            root.iconbitmap(default=str(icon_path))
+        elif icon_path.is_file():
+            from PIL import ImageTk
+
+            with Image.open(icon_path) as loaded_icon:
+                root._app_icon_photo = ImageTk.PhotoImage(loaded_icon.convert("RGBA"))
+            root.iconphoto(True, root._app_icon_photo)
     except Exception as e:
-        print(f"Failed to load icon: {e}")
-        
+        print(f"Failed to load icon from {icon_path}: {e}")
+
     app = HeartRateWidget(
         root,
         enable_experimental_clevo_ipc=experimental_clevo_ipc,
         keyboard_sync_default_on=keyboard_sync_default_on,
     )
     root.protocol("WM_DELETE_WINDOW", shutdown_bot)
-    
+
+    _single_instance_guard.start_listener(
+        lambda: root.after(0, app.handle_relaunch_activation)
+    )
+
     setup_tray_icon(app)
     
     bg_thread = threading.Thread(target=start_background_thread, args=(app,), daemon=True)
