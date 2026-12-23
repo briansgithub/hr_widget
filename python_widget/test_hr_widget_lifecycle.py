@@ -285,6 +285,65 @@ class WindowTaskbarAndTrayLifecycleTests(unittest.TestCase):
         self.assertEqual(scheduled[0][0], 0)
         self.assertEqual(scheduled[0][1], widget.toggle_window_visibility)
 
+    def test_setup_tray_icon_builds_servers_submenu_with_valid_pystray_arities(self):
+        toggled = []
+
+        class ImmediateRoot:
+            def after(self, _delay, callback, *args):
+                callback(*args)
+
+        entries = [
+            SimpleNamespace(id="1019421805406081055", name="Physics & Friends", enabled=True, discovered=True),
+            SimpleNamespace(id="2029421805406081056", name="2029421805406081056", enabled=False, discovered=False),
+        ]
+        enabled_map = {e.id: e.enabled for e in entries}
+
+        widget = hr_widget.HeartRateWidget.__new__(hr_widget.HeartRateWidget)
+        widget.root = ImmediateRoot()
+        widget.discord_var = SimpleNamespace(get=lambda: True, set=lambda _v: None)
+        widget.heartbeat_sound_var = SimpleNamespace(get=lambda: False, set=lambda _v: None)
+        widget.topmost_var = SimpleNamespace(get=lambda: True, set=lambda _v: None)
+        widget.guild_settings = SimpleNamespace(
+            list_entries=lambda: entries,
+            is_enabled=lambda gid: enabled_map[gid],
+        )
+        widget._set_discord_guild_enabled = lambda gid, val: toggled.append((gid, val))
+
+        captured = {}
+
+        class FakeIcon:
+            def __init__(self, _name, _image, _title, menu, action=None):
+                captured["menu"] = menu
+
+            def run(self):
+                pass
+
+        class FakeThread:
+            def __init__(self, target=None, daemon=None):
+                pass
+
+            def start(self):
+                pass
+
+        with (
+            patch.object(hr_widget.pystray, "Icon", FakeIcon),
+            patch.object(hr_widget.threading, "Thread", FakeThread),
+        ):
+            hr_widget.setup_tray_icon(widget)
+
+        # Evaluating bool(menu) forces pystray to materialize dynamic submenus and validate
+        # every MenuItem action's arity via _assert_action (the exact path icon.run() executes).
+        self.assertTrue(bool(captured["menu"]))
+        servers_item = next(
+            item for item in captured["menu"].items if getattr(item, "text", None) == "Discord Servers"
+        )
+        submenu_items = list(servers_item.submenu.items)
+        self.assertEqual(submenu_items[0].text, "Physics & Friends")
+        self.assertTrue(submenu_items[0].checked)
+        self.assertFalse(submenu_items[1].checked)
+        submenu_items[0](None)
+        self.assertEqual(toggled, [("1019421805406081055", False)])
+
 
 if __name__ == "__main__":
     unittest.main()

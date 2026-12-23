@@ -253,13 +253,30 @@ def ensure_window_icons(hwnd: int, icon_path: str | os.PathLike | None, user32=N
         return False
     try:
         u32 = user32 or ctypes.windll.user32
+        if user32 is None:
+            u32.SendMessageW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+            ]
+            u32.SendMessageW.restype = ctypes.c_void_p
+            u32.LoadImageW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_wchar_p,
+                ctypes.c_uint,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            u32.LoadImageW.restype = ctypes.c_void_p
         changed = False
         specs = (
             (ICON_SMALL, u32.GetSystemMetrics(SM_CXSMICON) or 16, u32.GetSystemMetrics(SM_CYSMICON) or 16),
             (ICON_BIG, u32.GetSystemMetrics(SM_CXICON) or 32, u32.GetSystemMetrics(SM_CYICON) or 32),
         )
         for icon_type, cx, cy in specs:
-            existing = u32.SendMessageW(ctypes.c_void_p(hwnd), WM_GETICON, icon_type, 0)
+            existing = u32.SendMessageW(ctypes.c_void_p(hwnd), WM_GETICON, icon_type, None)
             if existing:
                 continue
             hicon = u32.LoadImageW(None, str(path), IMAGE_ICON, cx, cy, LR_LOADFROMFILE)

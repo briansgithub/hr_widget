@@ -354,10 +354,20 @@ class HeartRateWidget:
         self.root.configure(bg=self.bg_color)
         self.root.attributes("-transparentcolor", self.bg_color)
 
-        # Start borderless
+        # Configure borderless + taskbar styles BEFORE first visible map so Windows 11
+        # receives HSHELL_WINDOWCREATED with WS_EX_APPWINDOW, icons, and AppUserModelID.
+        was_withdrawn = False
+        try:
+            was_withdrawn = self.root.state() == "withdrawn"
+        except Exception:
+            pass
+        if not was_withdrawn:
+            self.root.withdraw()
         self.root.overrideredirect(True)
-        # Force taskbar icon after the window is mapped
-        self.root.after(50, self._force_taskbar_icon)
+        self.root.update_idletasks()
+        self._force_taskbar_icon()
+        if not was_withdrawn:
+            self.root.deiconify()
 
         # The drawing canvas
         self.canvas = tk.Canvas(root, bg=self.bg_color, highlightthickness=0)
@@ -3881,6 +3891,22 @@ def setup_tray_icon(app):
             app._on_discord_servers_click()
         app.root.after(0, _open)
 
+    def _make_guild_toggle(gid):
+        def _toggle(_icon, _item):
+            app.root.after(
+                0,
+                lambda: app._set_discord_guild_enabled(
+                    gid,
+                    not app.guild_settings.is_enabled(gid),
+                ),
+            )
+        return _toggle
+
+    def _make_guild_checked(gid):
+        def _checked(_item):
+            return bool(app.guild_settings.is_enabled(gid))
+        return _checked
+
     def _build_servers_submenu():
         items = []
         entries = app.guild_settings.list_entries()
@@ -3891,14 +3917,8 @@ def setup_tray_icon(app):
                 items.append(
                     pystray.MenuItem(
                         label,
-                        lambda _icon, _item, g=gid: app.root.after(
-                            0,
-                            lambda g_id=g: app._set_discord_guild_enabled(
-                                g_id,
-                                not app.guild_settings.is_enabled(g_id),
-                            ),
-                        ),
-                        checked=lambda _item, g=gid: app.guild_settings.is_enabled(g),
+                        _make_guild_toggle(gid),
+                        checked=_make_guild_checked(gid),
                     )
                 )
             items.append(pystray.Menu.SEPARATOR)
@@ -4081,6 +4101,8 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, signal_handler)
 
     root = tk.Tk()
+    # Keep withdrawn until iconbitmap + overrideredirect + taskbar styles/AUMID are applied.
+    root.withdraw()
 
     # Set the window and taskbar icon
     icon_path = resolve_app_icon_path()
@@ -4108,6 +4130,9 @@ if __name__ == "__main__":
     )
 
     setup_tray_icon(app)
+    root.deiconify()
+    root.update_idletasks()
+    app.animate()
     
     bg_thread = threading.Thread(target=start_background_thread, args=(app,), daemon=True)
     bg_thread.start()
