@@ -221,35 +221,15 @@ function Update-WidgetShortcut {
 
 $results = @()
 
-# 1. Start Menu shortcut
+# Start Menu shortcut (pin to taskbar from Start Menu or from the running taskbar icon;
+# modifying .lnk files inside User Pinned\TaskBar in-place invalidates Windows 11's Taskband cache).
 $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
 $startMenuLink = Join-Path $startMenuDir "$ShortcutName.lnk"
 $res = Update-WidgetShortcut -LinkPath $startMenuLink -Kind "StartMenu"
 if ($res) { $results += $res }
 
-# 2. Existing pinned taskbar shortcuts pointing to hr_widget.py
-$taskbarDir = Join-Path $env:APPDATA "Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
-$updatedExistingPin = $false
-if (Test-Path -LiteralPath $taskbarDir) {
-    foreach ($lnk in (Get-ChildItem -LiteralPath $taskbarDir -Filter *.lnk -ErrorAction SilentlyContinue)) {
-        $existing = $wsh.CreateShortcut($lnk.FullName)
-        $isHrWidget = ($lnk.Name -match "hr_widget|BPMsworth") -or ($existing.Arguments -match "hr_widget\.py")
-        if ($isHrWidget) {
-            $res = Update-WidgetShortcut -LinkPath $lnk.FullName -Kind "TaskBarPin"
-            if ($res) {
-                $results += $res
-                if ($res.PreviousAumid -ne $AppUserModelId) {
-                    $updatedExistingPin = $true
-                }
-            }
-        }
-    }
-}
-
 if ($results.Count -gt 0) {
     $results | Format-List
 }
 
-if ($updatedExistingPin) {
-    Write-Output "NOTE: Windows 11 Explorer caches pinned taskbar button metadata. If the running app still opens a separate taskbar icon, unpin the old shortcut and right-click the running BPMsworth taskbar icon -> 'Pin to taskbar' (or restart explorer.exe)."
-}
+Write-Output "To pin to the Windows 11 taskbar: right-click the running BPMsworth taskbar icon (or 'BPMsworth HR Widget' in Start) -> 'Pin to taskbar'."
