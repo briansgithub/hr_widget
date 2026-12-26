@@ -75,6 +75,32 @@ class KeyboardSyncControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await controller.enable())
         self.assertTrue(await controller.disable())
 
+    async def test_clevo_probe_uses_configured_timeout_and_default_exceeds_two_seconds(self) -> None:
+        observed_timeouts: list[float] = []
+        original_wait_for = asyncio.wait_for
+
+        async def record_wait_for(awaitable, timeout=None):
+            observed_timeouts.append(timeout)
+            return await original_wait_for(awaitable, timeout=timeout)
+
+        process = AsyncMock()
+        process.returncode = 0
+        process.communicate.return_value = (b'{"status":"ok"}\n', b"")
+
+        backend = ClevoIpcBackend(enable_real_broker=True)
+        self.assertGreaterEqual(backend._probe_timeout, 10.0)
+        self.assertGreaterEqual(KeyboardSyncController.HELLO_TIMEOUT_SECONDS, 10.0)
+        self.assertGreaterEqual(KeyboardSyncController.DEFAULT_HEALTH_INTERVAL_SECONDS, 10.0)
+
+        custom = ClevoIpcBackend(enable_real_broker=True, probe_timeout=7.5)
+        with patch("keyboard_sync.shutil.which", return_value="broker.exe"), patch(
+            "keyboard_sync.asyncio.create_subprocess_exec", return_value=process
+        ), patch("keyboard_sync.asyncio.wait_for", side_effect=record_wait_for):
+            payload = await custom._run_probe_process()
+
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(observed_timeouts, [7.5])
+
     async def test_cancelled_read_only_probe_reaps_its_process(self) -> None:
         started = asyncio.Event()
 

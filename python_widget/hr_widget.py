@@ -75,6 +75,35 @@ KEYBOARD_BRIGHTNESS_MIN = 1
 KEYBOARD_BRIGHTNESS_MAX = 4
 KEYBOARD_BRIGHTNESS_UPDATE_SECONDS = 0.100
 KEYBOARD_BRIGHTNESS_LATENCY_LEAD_SECONDS = 0.025
+KEYBOARD_SYNC_APPLY_TIMEOUT_SECONDS = 2.5
+KEYBOARD_SYNC_LOG_PATH = Path(__file__).resolve().parent / "keyboard_sync.log"
+KEYBOARD_SYNC_LOG_MAX_BYTES = 262144
+_keyboard_sync_log_lock = threading.Lock()
+
+
+def _log_keyboard_sync_event(event, **details):
+    payload = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "pid": os.getpid(),
+        "event": event,
+    }
+    payload.update(details)
+    try:
+        line = json.dumps(payload, default=str) + "\n"
+        with _keyboard_sync_log_lock:
+            try:
+                if (
+                    KEYBOARD_SYNC_LOG_PATH.is_file()
+                    and KEYBOARD_SYNC_LOG_PATH.stat().st_size >= KEYBOARD_SYNC_LOG_MAX_BYTES
+                ):
+                    backup = KEYBOARD_SYNC_LOG_PATH.with_name(f"{KEYBOARD_SYNC_LOG_PATH.name}.1")
+                    os.replace(KEYBOARD_SYNC_LOG_PATH, backup)
+            except Exception:
+                pass
+            with open(KEYBOARD_SYNC_LOG_PATH, "a", encoding="utf-8") as handle:
+                handle.write(line)
+    except Exception:
+        pass
 
 # Standard Bluetooth LE Heart Rate UUID
 HR_MEASUREMENT_UUID = "00002a37-0000-1000-8000-00805f9b34fb"
@@ -557,7 +586,15 @@ class HeartRateWidget:
         # Construction stays inert. Default-on activation occurs only after the
         # background loop is ready and the signed broker completes its safety probe.
         self.keyboard_sync = KeyboardSyncController(
-            ClevoIpcBackend(enable_real_broker=self._keyboard_sync_opt_in)
+            ClevoIpcBackend(
+                enable_real_broker=self._keyboard_sync_opt_in,
+                probe_timeout=KeyboardSyncController.HELLO_TIMEOUT_SECONDS,
+            ),
+            apply_timeout=KEYBOARD_SYNC_APPLY_TIMEOUT_SECONDS,
+            probe_timeout=KeyboardSyncController.HELLO_TIMEOUT_SECONDS,
+            start_timeout=KeyboardSyncController.HELLO_TIMEOUT_SECONDS,
+            stop_timeout=KeyboardSyncController.STOP_TIMEOUT_SECONDS,
+            health_interval=KeyboardSyncController.DEFAULT_HEALTH_INTERVAL_SECONDS,
         )
 
         self.new_threshold_var = tk.BooleanVar(value=True)
@@ -2225,6 +2262,8 @@ class HeartRateWidget:
             )
 
     def _refresh_keyboard_sync_availability(self):
+        if getattr(self, "keyboard_sync", None) is not None:
+            self._reconcile_keyboard_sync_state()
         if not self._keyboard_sync_opt_in:
             self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
             return
@@ -2268,7 +2307,20 @@ class HeartRateWidget:
             except Exception:
                 pass
 
-    def _render_keyboard_sync_off(self, label="Keyboard sync"):
+    def _keyboard_sync_fault_hint(self):
+        fault = getattr(self.keyboard_sync, "fault", None)
+        code = getattr(fault, "code", None)
+        message = getattr(fault, "message", None)
+        if not code and not message:
+            return "Lighting sync unavailable or blocked on this host"
+        detail = (message or "").strip()
+        if len(detail) > 96:
+            detail = detail[:95].rstrip() + "…"
+        if code and detail:
+            return f"Blocked ({code})\n{detail}"
+        return f"Blocked ({code})" if code else detail
+
+    def _render_keyboard_sync_off(self, label="Keyboard sync", hint=None):
         self._updating_keyboard_sync_var = True
         try:
             self.keyboard_sync_var.set(False)
@@ -2278,7 +2330,9 @@ class HeartRateWidget:
         self._last_requested_keyboard_color = None
         self._last_requested_keyboard_brightness = None
         self._last_keyboard_brightness_request_time = float("-inf")
-        if "blocked" in label.casefold():
+        if hint is not None:
+            self._set_keyboard_sync_hint(hint)
+        elif "blocked" in label.casefold():
             self._set_keyboard_sync_hint("Lighting sync unavailable or blocked on this host")
         else:
             self._set_keyboard_sync_hint("Lighting sync off · uses Clevo OEM IPC when enabled")
@@ -2320,19 +2374,32 @@ class HeartRateWidget:
             self._last_requested_keyboard_color = None
             self._last_requested_keyboard_brightness = None
             self._last_keyboard_brightness_request_time = float("-inf")
+            _log_keyboard_sync_event(
+                "enabled",
+                state=str(getattr(self.keyboard_sync, "state", "active")),
+            )
             return
 
         self._keyboard_sync_desired = False
         quarantined = self.keyboard_sync.state is KeyboardSyncState.QUARANTINED
+        message = self._keyboard_sync_failure_message()
+        fault = getattr(self.keyboard_sync, "fault", None)
+        _log_keyboard_sync_event(
+            "enable_failed",
+            state=str(getattr(self.keyboard_sync, "state", None)),
+            code=getattr(fault, "code", None),
+            message=message,
+            broker_stop_confirmed=getattr(self.keyboard_sync, "broker_stop_confirmed", None),
+        )
         self._render_keyboard_sync_off(
-            "Keyboard sync blocked"
+            "Keyboard sync blocked",
+            hint=self._keyboard_sync_fault_hint(),
         )
         if self.keyboard_sync.state in {
             KeyboardSyncState.BLOCKED,
             KeyboardSyncState.QUARANTINED,
         }:
             self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
-        message = self._keyboard_sync_failure_message()
         print(f"[keyboard sync] {message}")
         try:
             messagebox.showwarning(
@@ -2353,12 +2420,30 @@ class HeartRateWidget:
             return
         self._keyboard_sync_future = None
         if not stopped or self.keyboard_sync.state == KeyboardSyncState.QUARANTINED:
-            self._render_keyboard_sync_off("Keyboard sync blocked")
+            fault = getattr(self.keyboard_sync, "fault", None)
+            _log_keyboard_sync_event(
+                "disable_failed",
+                state=str(getattr(self.keyboard_sync, "state", None)),
+                code=getattr(fault, "code", None),
+                message=getattr(fault, "message", None),
+                broker_stop_confirmed=getattr(self.keyboard_sync, "broker_stop_confirmed", None),
+            )
+            self._render_keyboard_sync_off(
+                "Keyboard sync blocked",
+                hint=self._keyboard_sync_fault_hint(),
+            )
             self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
         elif self.keyboard_sync.state == KeyboardSyncState.BLOCKED:
-            self._render_keyboard_sync_off("Keyboard sync blocked")
+            self._render_keyboard_sync_off(
+                "Keyboard sync blocked",
+                hint=self._keyboard_sync_fault_hint(),
+            )
             self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
         else:
+            _log_keyboard_sync_event(
+                "disabled",
+                state=str(getattr(self.keyboard_sync, "state", None)),
+            )
             self._render_keyboard_sync_off()
             if self._keyboard_sync_opt_in and not globals().get("_shutdown_initiated", False):
                 self.keyboard_sync_checkbox.config(state=tk.NORMAL, cursor="hand2")
@@ -2659,12 +2744,18 @@ class HeartRateWidget:
         if self.keyboard_sync_var.get() or self._keyboard_sync_desired:
             self._keyboard_sync_desired = False
             self._keyboard_sync_generation += 1
-            label = (
-                "Keyboard sync blocked"
-                if self.keyboard_sync.state == KeyboardSyncState.QUARANTINED
-                else "Keyboard sync blocked"
+            fault = getattr(self.keyboard_sync, "fault", None)
+            _log_keyboard_sync_event(
+                "runtime_stopped",
+                state=str(self.keyboard_sync.state),
+                code=getattr(fault, "code", None),
+                message=getattr(fault, "message", None),
+                broker_stop_confirmed=getattr(self.keyboard_sync, "broker_stop_confirmed", None),
             )
-            self._render_keyboard_sync_off(label)
+            self._render_keyboard_sync_off(
+                "Keyboard sync blocked",
+                hint=self._keyboard_sync_fault_hint(),
+            )
             self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
 
     def _prepare_keyboard_sync_for_suspend(self):

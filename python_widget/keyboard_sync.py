@@ -528,6 +528,7 @@ class ClevoIpcBackend(KeyboardLightingBackend):
     _BACKEND_VERSION = "0.2.7"
     _PACKAGE_PREFIX = "HRWidget.ClevoBroker.Experimental_0.2.7.0_x64__"
     _HARDWARE_IDENTITY = "Micro Electronics Inc|1520|PB50EF-G"
+    _DEFAULT_PROBE_TIMEOUT_SECONDS = 10.0
     _REASON = (
         "Keyboard sync is unavailable unless this session explicitly enables "
         "the installed experimental packaged broker."
@@ -538,9 +539,13 @@ class ClevoIpcBackend(KeyboardLightingBackend):
         snapshot_provider: ReadOnlySnapshotProvider | None = None,
         *,
         enable_real_broker: bool = False,
+        probe_timeout: float = _DEFAULT_PROBE_TIMEOUT_SECONDS,
     ) -> None:
+        if not math.isfinite(probe_timeout) or probe_timeout <= 0:
+            raise ValueError("probe_timeout must be finite and positive")
         self._snapshot_provider = snapshot_provider
         self._enable_real_broker = bool(enable_real_broker)
+        self._probe_timeout = float(probe_timeout)
         self.last_snapshot: ReadOnlySystemSnapshot | None = None
         self.matching_target: ClevoTarget | None = None
         self._probe_payload: dict[str, Any] | None = None
@@ -815,7 +820,10 @@ class ClevoIpcBackend(KeyboardLightingBackend):
             creationflags=0x08000000,
         )
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=2.0)
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(),
+                timeout=self._probe_timeout,
+            )
         except asyncio.TimeoutError:
             process.kill()
             await process.wait()
@@ -1317,9 +1325,10 @@ class KeyboardSyncController:
 
     MINIMUM_INTERVAL_SECONDS = 0.1
     HEALTH_INTERVAL_SECONDS = 1.0
-    HELLO_TIMEOUT_SECONDS = 2.0
+    DEFAULT_HEALTH_INTERVAL_SECONDS = 15.0
+    HELLO_TIMEOUT_SECONDS = 10.0
     OPERATION_TIMEOUT_SECONDS = 1.0
-    STOP_TIMEOUT_SECONDS = 2.0
+    STOP_TIMEOUT_SECONDS = 5.0
     _PACING_SLEEP_FLOOR_SECONDS = 0.000001
 
     _ALLOWED_TRANSITIONS: dict[KeyboardSyncState, frozenset[KeyboardSyncState]] = {
@@ -1357,7 +1366,7 @@ class KeyboardSyncController:
         probe_timeout: float = HELLO_TIMEOUT_SECONDS,
         start_timeout: float = HELLO_TIMEOUT_SECONDS,
         stop_timeout: float = STOP_TIMEOUT_SECONDS,
-        health_interval: float = HEALTH_INTERVAL_SECONDS,
+        health_interval: float = DEFAULT_HEALTH_INTERVAL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
         health_sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,

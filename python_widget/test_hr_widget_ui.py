@@ -355,6 +355,11 @@ class DragInteractionTests(unittest.TestCase):
 
 
 class KeyboardSyncUiTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(hr_widget_module, "_log_keyboard_sync_event")
+        self._mock_kb_log = patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_keyboard_work_is_rejected_before_background_ready(self):
         class RunningLoop:
             @staticmethod
@@ -475,6 +480,40 @@ class KeyboardSyncUiTests(unittest.TestCase):
 
         self.assertIn("blocked", widget.keyboard_sync_checkbox.options["text"])
         self.assertEqual(widget.keyboard_sync_checkbox.options["state"], "disabled")
+
+    def test_runtime_quarantine_reconcile_surfaces_fault_hint_and_logs(self):
+        widget = HeartRateWidget.__new__(HeartRateWidget)
+        widget.keyboard_sync_var = _Variable(True)
+        widget.keyboard_sync_checkbox = _Placeable()
+        widget.keyboard_sync_status_label = _Placeable()
+        widget._updating_keyboard_sync_var = False
+        widget._keyboard_sync_generation = 1
+        widget._keyboard_sync_desired = True
+        widget.keyboard_sync = SimpleNamespace(
+            enabled=False,
+            state=hr_widget_module.KeyboardSyncState.QUARANTINED,
+            broker_stop_confirmed=True,
+            fault=SimpleNamespace(
+                code="OEM_HEALTH_LOST",
+                message="Periodic OEM health verification failed: the read-only OEM health check timed out",
+            ),
+        )
+        logged = []
+        with patch.object(
+            hr_widget_module,
+            "_log_keyboard_sync_event",
+            side_effect=lambda event, **details: logged.append((event, details)),
+        ):
+            widget._reconcile_keyboard_sync_state()
+
+        self.assertFalse(widget.keyboard_sync_var.get())
+        self.assertFalse(widget._keyboard_sync_desired)
+        self.assertIn("blocked", widget.keyboard_sync_checkbox.options["text"])
+        self.assertEqual(widget.keyboard_sync_checkbox.options["state"], "disabled")
+        self.assertIn("OEM_HEALTH_LOST", widget.keyboard_sync_status_label.options["text"])
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0][0], "runtime_stopped")
+        self.assertEqual(logged[0][1]["code"], "OEM_HEALTH_LOST")
 
     def test_successful_enable_makes_keyboard_sync_clickable(self):
         widget = HeartRateWidget.__new__(HeartRateWidget)
