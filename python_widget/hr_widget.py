@@ -75,9 +75,16 @@ KEYBOARD_BRIGHTNESS_MIN = 1
 KEYBOARD_BRIGHTNESS_MAX = 4
 KEYBOARD_BRIGHTNESS_UPDATE_SECONDS = 0.100
 KEYBOARD_BRIGHTNESS_LATENCY_LEAD_SECONDS = 0.025
+def _default_keyboard_sync_log_path():
+    local_app_data = os.getenv("LOCALAPPDATA")
+    if local_app_data:
+        return Path(local_app_data) / "hr_widget" / "keyboard_sync.log"
+    return Path.home() / ".local" / "state" / "hr_widget" / "keyboard_sync.log"
+
+
 KEYBOARD_SYNC_APPLY_TIMEOUT_SECONDS = 2.5
 KEYBOARD_SYNC_HEARTBEAT_LOG_SECONDS = 300.0
-KEYBOARD_SYNC_LOG_PATH = Path(__file__).resolve().parent / "keyboard_sync.log"
+KEYBOARD_SYNC_LOG_PATH = _default_keyboard_sync_log_path()
 KEYBOARD_SYNC_LOG_MAX_BYTES = 512 * 1024
 _keyboard_sync_log_lock = threading.Lock()
 
@@ -94,6 +101,7 @@ def _log_keyboard_sync_event(event, **details):
     try:
         line = json.dumps(payload, default=str) + "\n"
         with _keyboard_sync_log_lock:
+            KEYBOARD_SYNC_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
             try:
                 if (
                     KEYBOARD_SYNC_LOG_PATH.is_file()

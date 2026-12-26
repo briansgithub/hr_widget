@@ -521,8 +521,15 @@ class KeyboardSyncUiTests(unittest.TestCase):
         from pathlib import Path
 
         self._kb_log_patcher.stop()
+        with patch.dict(hr_widget_module.os.environ, {"LOCALAPPDATA": r"C:\Users\demo\AppData\Local"}):
+            default_path = hr_widget_module._default_keyboard_sync_log_path()
+            self.assertEqual(
+                default_path,
+                Path(r"C:\Users\demo\AppData\Local") / "hr_widget" / "keyboard_sync.log",
+            )
+
         with tempfile.TemporaryDirectory() as tmp:
-            log_path = Path(tmp) / "keyboard_sync.log"
+            log_path = Path(tmp) / "nested" / "hr_widget" / "keyboard_sync.log"
             with (
                 patch.object(hr_widget_module, "KEYBOARD_SYNC_LOG_PATH", log_path),
                 patch.object(hr_widget_module, "KEYBOARD_SYNC_LOG_MAX_BYTES", 80),
