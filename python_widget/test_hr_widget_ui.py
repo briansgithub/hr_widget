@@ -356,9 +356,9 @@ class DragInteractionTests(unittest.TestCase):
 
 class KeyboardSyncUiTests(unittest.TestCase):
     def setUp(self):
-        patcher = patch.object(hr_widget_module, "_log_keyboard_sync_event")
-        self._mock_kb_log = patcher.start()
-        self.addCleanup(patcher.stop)
+        self._kb_log_patcher = patch.object(hr_widget_module, "_log_keyboard_sync_event")
+        self._mock_kb_log = self._kb_log_patcher.start()
+        self.addCleanup(self._kb_log_patcher.stop)
 
     def test_keyboard_work_is_rejected_before_background_ready(self):
         class RunningLoop:
@@ -514,6 +514,33 @@ class KeyboardSyncUiTests(unittest.TestCase):
         self.assertEqual(len(logged), 1)
         self.assertEqual(logged[0][0], "runtime_stopped")
         self.assertEqual(logged[0][1]["code"], "OEM_HEALTH_LOST")
+
+    def test_persistent_keyboard_sync_log_writes_timestamps_and_rotates_as_dot_log(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        self._kb_log_patcher.stop()
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "keyboard_sync.log"
+            with (
+                patch.object(hr_widget_module, "KEYBOARD_SYNC_LOG_PATH", log_path),
+                patch.object(hr_widget_module, "KEYBOARD_SYNC_LOG_MAX_BYTES", 80),
+            ):
+                hr_widget_module._log_keyboard_sync_event("first", detail="x" * 60)
+                hr_widget_module._log_keyboard_sync_event("second", detail="y" * 60)
+                hr_widget_module._log_keyboard_sync_event("third", detail="z" * 60)
+
+            prev1 = log_path.with_name("keyboard_sync.prev.log")
+            prev2 = log_path.with_name("keyboard_sync.prev2.log")
+            self.assertTrue(log_path.is_file())
+            self.assertTrue(prev1.is_file())
+            self.assertTrue(prev2.is_file())
+            record = json.loads(log_path.read_text(encoding="utf-8").strip())
+            self.assertEqual(record["event"], "third")
+            self.assertIn("ts", record)
+            self.assertIn("local", record)
+            self.assertIn("pid", record)
 
     def test_successful_enable_makes_keyboard_sync_clickable(self):
         widget = HeartRateWidget.__new__(HeartRateWidget)

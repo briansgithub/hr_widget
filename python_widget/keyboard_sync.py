@@ -540,12 +540,14 @@ class ClevoIpcBackend(KeyboardLightingBackend):
         *,
         enable_real_broker: bool = False,
         probe_timeout: float = _DEFAULT_PROBE_TIMEOUT_SECONDS,
+        event_logger: Callable[..., None] | None = None,
     ) -> None:
         if not math.isfinite(probe_timeout) or probe_timeout <= 0:
             raise ValueError("probe_timeout must be finite and positive")
         self._snapshot_provider = snapshot_provider
         self._enable_real_broker = bool(enable_real_broker)
         self._probe_timeout = float(probe_timeout)
+        self._event_logger = event_logger
         self.last_snapshot: ReadOnlySystemSnapshot | None = None
         self.matching_target: ClevoTarget | None = None
         self._probe_payload: dict[str, Any] | None = None
@@ -553,6 +555,14 @@ class ClevoIpcBackend(KeyboardLightingBackend):
         self._guard: _WindowsBrokerGuard | None = None
         self._lease_id: str | None = None
         self._original_color: StaticColor | None = None
+
+    def _emit_event(self, event: str, **details: Any) -> None:
+        if self._event_logger is None:
+            return
+        try:
+            self._event_logger(event, **details)
+        except Exception:
+            pass
 
     async def probe(self) -> BackendProbe:
         if self._snapshot_provider is not None:
@@ -612,6 +622,8 @@ class ClevoIpcBackend(KeyboardLightingBackend):
         guard = _WindowsBrokerGuard()
         guard.acquire()
         creationflags = 0x08000000
+        started_at = time.perf_counter()
+        process: asyncio.subprocess.Process | None = None
         try:
             process = await asyncio.create_subprocess_exec(
                 executable,
@@ -622,7 +634,14 @@ class ClevoIpcBackend(KeyboardLightingBackend):
                 creationflags=creationflags,
             )
             guard.attach(process.pid)
-        except BaseException:
+        except BaseException as exc:
+            self._emit_event(
+                "broker_start_error",
+                lease=lease_id[:8],
+                broker_pid=None if process is None else process.pid,
+                elapsed_ms=round((time.perf_counter() - started_at) * 1000.0, 1),
+                error=f"{type(exc).__name__}: {exc}",
+            )
             guard.close()
             raise
 
@@ -649,13 +668,28 @@ class ClevoIpcBackend(KeyboardLightingBackend):
             ready = await self._read_message()
             if ready != {"type": "READY", "lease_id": lease_id}:
                 raise ProtocolValidationError("The broker READY lease did not match.")
-        except BaseException:
+        except BaseException as exc:
+            self._emit_event(
+                "broker_start_error",
+                lease=lease_id[:8],
+                broker_pid=process.pid,
+                returncode=process.returncode,
+                elapsed_ms=round((time.perf_counter() - started_at) * 1000.0, 1),
+                error=f"{type(exc).__name__}: {exc}",
+            )
             await self.stop()
             raise
 
         channels = self._probe_payload["original_physical_rgb"]
         original = StaticColor(*channels)
         self._original_color = original
+        self._emit_event(
+            "broker_started",
+            lease=lease_id[:8],
+            broker_pid=process.pid,
+            elapsed_ms=round((time.perf_counter() - started_at) * 1000.0, 1),
+            original_rgb=original.as_dict(),
+        )
         return BackendStart(
             lease_id=lease_id,
             backend_id=self._BACKEND_ID,
@@ -678,7 +712,19 @@ class ClevoIpcBackend(KeyboardLightingBackend):
         )
         response = await self._read_message()
         if response.get("type") == "NACK":
-            raise KeyboardSyncError(f"Broker rejected lighting command: {response.get('code')}")
+            self._emit_event(
+                "broker_nack",
+                op="SET_COLOR",
+                sequence=request.sequence,
+                code=response.get("code"),
+                phase=response.get("phase"),
+                fatal=response.get("fatal"),
+                rgb=request.color.as_dict(),
+            )
+            raise KeyboardSyncError(
+                f"Broker rejected lighting command: {response.get('code')} "
+                f"(phase={response.get('phase')})"
+            )
         expected = {
             "type": "ACK",
             "lease_id": request.lease_id,
@@ -709,7 +755,19 @@ class ClevoIpcBackend(KeyboardLightingBackend):
         )
         response = await self._read_message()
         if response.get("type") == "NACK":
-            raise KeyboardSyncError(f"Broker rejected brightness command: {response.get('code')}")
+            self._emit_event(
+                "broker_nack",
+                op="SET_BRIGHTNESS",
+                sequence=request.sequence,
+                code=response.get("code"),
+                phase=response.get("phase"),
+                fatal=response.get("fatal"),
+                level=request.level,
+            )
+            raise KeyboardSyncError(
+                f"Broker rejected brightness command: {response.get('code')} "
+                f"(phase={response.get('phase')})"
+            )
         expected = {
             "type": "BRIGHTNESS_ACK",
             "lease_id": request.lease_id,
@@ -758,25 +816,50 @@ class ClevoIpcBackend(KeyboardLightingBackend):
             and payload.get("fnkey_start_time_utc_ticks")
             == original.get("fnkey_start_time_utc_ticks")
         )
-        return BackendVerification(
+        package_unchanged = (
+            payload.get("package_full_name") == original.get("package_full_name")
+            and payload.get("sha256") == original.get("sha256")
+        )
+        cpu_sentinel = self._cpu_sentinel(payload)
+        verification = BackendVerification(
             lease_id=lease_id,
             receiver_identity_verified=process_healthy,
             fnkey_resident=same_fnkey,
             fnkey_identity_verified=same_fnkey,
             required_services_running=True,
-            package_identities_unchanged=(
-                payload.get("package_full_name") == original.get("package_full_name")
-                and payload.get("sha256") == original.get("sha256")
-            ),
-            cpu_profile_control_available=self._cpu_sentinel(payload) is not None,
+            package_identities_unchanged=package_unchanged,
+            cpu_profile_control_available=cpu_sentinel is not None,
             oem_lighting_owner_resident=same_fnkey,
         )
+        if not verification.all_safe:
+            self._emit_event(
+                "broker_health_mismatch",
+                process_healthy=process_healthy,
+                broker_returncode=None if self._process is None else self._process.returncode,
+                orig_fnkey_pid=original.get("fnkey_pid"),
+                cur_fnkey_pid=payload.get("fnkey_pid"),
+                orig_fnkey_ticks=original.get("fnkey_start_time_utc_ticks"),
+                cur_fnkey_ticks=payload.get("fnkey_start_time_utc_ticks"),
+                package_unchanged=package_unchanged,
+                cpu_sentinel=cpu_sentinel,
+                led_state=payload.get("state"),
+            )
+        return verification
 
     async def stop(self) -> None:
         process = self._process
-        if process is not None and process.returncode is None:
-            process.kill()
-            await process.wait()
+        if process is not None:
+            killed = False
+            if process.returncode is None:
+                process.kill()
+                killed = True
+                await process.wait()
+            self._emit_event(
+                "broker_stopped",
+                broker_pid=process.pid,
+                returncode=process.returncode,
+                killed=killed,
+            )
         self._clear_process_guard()
 
     def _clear_process_guard(self) -> None:
@@ -805,13 +888,37 @@ class ClevoIpcBackend(KeyboardLightingBackend):
             raise KeyboardSyncError("Broker output is unavailable.")
         line = await process.stdout.readline()
         if not line:
-            raise KeyboardSyncError("Broker exited before acknowledging the operation.")
+            stderr_text = ""
+            if process.stderr is not None:
+                try:
+                    raw_err = await asyncio.wait_for(process.stderr.read(1024), timeout=0.2)
+                    stderr_text = raw_err.decode("utf-8", errors="replace").strip()[:500]
+                except Exception:
+                    pass
+            rc = process.returncode
+            if rc is None:
+                try:
+                    rc = await asyncio.wait_for(process.wait(), timeout=0.2)
+                except Exception:
+                    rc = process.returncode
+            self._emit_event(
+                "broker_eof",
+                broker_pid=getattr(process, "pid", None),
+                returncode=rc,
+                stderr=stderr_text or None,
+            )
+            detail = f" (exit_code={rc})" if rc is not None else ""
+            if stderr_text:
+                detail += f": {stderr_text[:160]}"
+            raise KeyboardSyncError(f"Broker exited before acknowledging the operation{detail}.")
         return JsonLineProtocol.decode(line)
 
     async def _run_probe_process(self) -> dict[str, Any]:
         executable = shutil.which(self._ALIAS)
         if not executable:
+            self._emit_event("broker_probe_error", kind="alias_missing")
             raise BackendUnavailableError("The experimental broker execution alias is unavailable.")
+        started_at = time.perf_counter()
         process = await asyncio.create_subprocess_exec(
             executable,
             "--probe",
@@ -825,28 +932,92 @@ class ClevoIpcBackend(KeyboardLightingBackend):
                 timeout=self._probe_timeout,
             )
         except asyncio.TimeoutError:
+            elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 1)
             process.kill()
             await process.wait()
+            self._emit_event(
+                "broker_probe_error",
+                kind="timeout",
+                elapsed_ms=elapsed_ms,
+                timeout_s=self._probe_timeout,
+            )
             raise BackendUnavailableError("The broker read-only probe timed out.") from None
         except asyncio.CancelledError:
             # The controller can expire a health check before this probe's own
             # timeout. Reap only our read-only child before releasing its slot.
+            elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 1)
             if process.returncode is None:
                 process.kill()
             await process.wait()
+            self._emit_event(
+                "broker_probe_error",
+                kind="cancelled",
+                elapsed_ms=elapsed_ms,
+            )
             raise
+        elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 1)
+        stderr_text = stderr.decode("utf-8", errors="replace").strip()[:500] if stderr else ""
         if len(stdout) > JsonLineProtocol.MAX_LINE_BYTES or not stdout:
+            self._emit_event(
+                "broker_probe_error",
+                kind="empty_or_oversized",
+                elapsed_ms=elapsed_ms,
+                exit_code=process.returncode,
+                stdout_bytes=len(stdout),
+                stderr=stderr_text or None,
+            )
             raise ProtocolValidationError("The broker probe response was empty or oversized.")
         try:
             payload = json.loads(stdout)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._emit_event(
+                "broker_probe_error",
+                kind="invalid_json",
+                elapsed_ms=elapsed_ms,
+                exit_code=process.returncode,
+                stderr=stderr_text or None,
+                error=str(exc),
+            )
             raise ProtocolValidationError("The broker probe response was invalid JSON.") from exc
         if not isinstance(payload, dict):
+            self._emit_event(
+                "broker_probe_error",
+                kind="non_object_json",
+                elapsed_ms=elapsed_ms,
+                exit_code=process.returncode,
+            )
             raise ProtocolValidationError("The broker probe response root was not an object.")
         payload["_exit_code"] = process.returncode
         if process.returncode not in {0, 4}:
-            detail = stderr.decode("utf-8", errors="replace").strip()
-            raise BackendUnavailableError(payload.get("error") or detail or "Broker probe failed.")
+            self._emit_event(
+                "broker_probe_error",
+                kind="nonzero_exit",
+                elapsed_ms=elapsed_ms,
+                exit_code=process.returncode,
+                error=payload.get("error") or stderr_text or "Broker probe failed.",
+                stderr=stderr_text or None,
+            )
+            raise BackendUnavailableError(payload.get("error") or stderr_text or "Broker probe failed.")
+        if payload.get("status") != "ok":
+            self._emit_event(
+                "broker_probe_error",
+                kind="blocked_status",
+                elapsed_ms=elapsed_ms,
+                exit_code=process.returncode,
+                reason=payload.get("reason") or payload.get("error"),
+                state=payload.get("state"),
+            )
+        elif self._probe_payload is None or self._process is None or elapsed_ms >= 500.0:
+            self._emit_event(
+                "broker_probe_ok",
+                elapsed_ms=elapsed_ms,
+                exit_code=process.returncode,
+                fnkey_pid=payload.get("fnkey_pid"),
+                cpu_profile=self._cpu_sentinel(payload),
+                original_physical_rgb=payload.get("original_physical_rgb"),
+                original_brightness_level=payload.get("original_brightness_level"),
+                slow=elapsed_ms >= 500.0,
+            )
         return payload
 
     def _validate_probe_payload(self, payload: Mapping[str, Any]) -> None:
@@ -1370,6 +1541,7 @@ class KeyboardSyncController:
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
         health_sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        event_logger: Callable[..., None] | None = None,
     ) -> None:
         if min_apply_interval < self.MINIMUM_INTERVAL_SECONDS:
             raise ValueError("min_apply_interval must be at least 0.1 second")
@@ -1396,6 +1568,15 @@ class KeyboardSyncController:
         self._clock = clock
         self._sleep = sleeper
         self._health_sleep = health_sleeper
+        self._event_logger = event_logger
+
+        self._apply_color_ok_count = 0
+        self._apply_brightness_ok_count = 0
+        self._health_ok_count = 0
+        self._max_apply_ms = 0.0
+        self._max_health_ms = 0.0
+        self._last_apply_duration_ms: float | None = None
+        self._last_health_duration_ms: float | None = None
 
         self._state = KeyboardSyncState.OEM_ONLY
         self._fault: ControllerFault | None = None
@@ -1472,6 +1653,40 @@ class KeyboardSyncController:
         the broker itself has positively stopped.
         """
         return not self._backend_may_be_running
+
+    def diagnostics_snapshot(self) -> dict[str, Any]:
+        return {
+            "state": self._state.value,
+            "broker_stop_confirmed": self.broker_stop_confirmed,
+            "apply_color_ok": self._apply_color_ok_count,
+            "apply_brightness_ok": self._apply_brightness_ok_count,
+            "health_ok": self._health_ok_count,
+            "max_apply_ms": round(self._max_apply_ms, 1),
+            "max_health_ms": round(self._max_health_ms, 1),
+            "last_apply_ms": (
+                None
+                if self._last_apply_duration_ms is None
+                else round(self._last_apply_duration_ms, 1)
+            ),
+            "last_health_ms": (
+                None
+                if self._last_health_duration_ms is None
+                else round(self._last_health_duration_ms, 1)
+            ),
+            "applied_color": (
+                None if self._applied_color is None else self._applied_color.as_dict()
+            ),
+            "applied_brightness": self._applied_brightness,
+            "fault_code": None if self._fault is None else self._fault.code,
+        }
+
+    def _emit_event(self, event: str, **details: Any) -> None:
+        if self._event_logger is None:
+            return
+        try:
+            self._event_logger(event, **details)
+        except Exception:
+            pass
 
     @staticmethod
     async def _await_backend_deadline(
@@ -1910,6 +2125,25 @@ class KeyboardSyncController:
                                     "The backend acknowledgment did not match the in-flight request.",
                                 )
 
+                        duration_ms = max(0.0, (self._clock() - started_at) * 1000.0)
+                        self._last_apply_duration_ms = duration_ms
+                        if duration_ms > self._max_apply_ms:
+                            self._max_apply_ms = duration_ms
+                        if quarantine is not None or duration_ms >= 500.0:
+                            self._emit_event(
+                                "apply_issue" if quarantine is not None else "slow_apply",
+                                kind="color" if isinstance(request, ApplyRequest) else "brightness",
+                                sequence=request.sequence,
+                                value=(
+                                    request.color.as_dict()
+                                    if isinstance(request, ApplyRequest)
+                                    else request.level
+                                ),
+                                duration_ms=round(duration_ms, 1),
+                                quarantine_code=None if quarantine is None else quarantine[0],
+                                quarantine_message=None if quarantine is None else quarantine[1],
+                            )
+
                         # #region agent log
                         if isinstance(request, BrightnessRequest):
                             duration_s = self._clock() - started_at
@@ -1939,8 +2173,10 @@ class KeyboardSyncController:
                                 self._inflight = None
                                 if isinstance(ack, ApplyAck):
                                     self._applied_color = ack.color
+                                    self._apply_color_ok_count += 1
                                 else:
                                     self._applied_brightness = ack.level
+                                    self._apply_brightness_ok_count += 1
                                 if self._state is KeyboardSyncState.DRAINING:
                                     return
                                 if self._state is not KeyboardSyncState.APPLYING:
@@ -2279,6 +2515,8 @@ class KeyboardSyncController:
             return problem
 
     async def _verification_problem_locked(self, lease_id: str) -> str | None:
+        started_at = self._clock()
+        problem: str | None = None
         try:
             result = await self._await_backend_deadline(
                 self._backend.verify_oem_health(lease_id),
@@ -2290,12 +2528,34 @@ class KeyboardSyncController:
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
-            return "the read-only OEM health check timed out"
+            problem = "the read-only OEM health check timed out"
         except Exception as exc:
-            return "the read-only OEM health check failed: " + (
+            problem = "the read-only OEM health check failed: " + (
                 str(exc) or type(exc).__name__
             )
-        return self._validate_verification(result, lease_id)
+        else:
+            problem = self._validate_verification(result, lease_id)
+
+        duration_ms = max(0.0, (self._clock() - started_at) * 1000.0)
+        self._last_health_duration_ms = duration_ms
+        if duration_ms > self._max_health_ms:
+            self._max_health_ms = duration_ms
+        if problem is None:
+            self._health_ok_count += 1
+            if duration_ms >= 1000.0:
+                self._emit_event(
+                    "slow_health_check",
+                    duration_ms=round(duration_ms, 1),
+                    health_ok_count=self._health_ok_count,
+                )
+        else:
+            self._emit_event(
+                "health_check_failed",
+                duration_ms=round(duration_ms, 1),
+                problem=problem,
+                health_ok_count=self._health_ok_count,
+            )
+        return problem
 
     async def _restore_problem(self, started: BackendStart) -> str | None:
         try:
@@ -2443,11 +2703,19 @@ class KeyboardSyncController:
         )
 
     def _block_unlocked(self, code: str, message: str) -> None:
+        previous_state = self._state.value
         self._fault = ControllerFault(code=code, message=message, unknown_outcome=False)
         self._transition_unlocked(KeyboardSyncState.BLOCKED)
         self._idle_event.set()
+        self._emit_event(
+            "controller_blocked",
+            code=code,
+            message=message,
+            from_state=previous_state,
+        )
 
     def _quarantine_unlocked(self, code: str, message: str) -> None:
+        previous_state = self._state.value
         _agent_log(
             "keyboard_sync.py:_quarantine_unlocked",
             "keyboard sync fault",
@@ -2458,6 +2726,17 @@ class KeyboardSyncController:
         self._idle_event.clear()
         if self._state is not KeyboardSyncState.QUARANTINED:
             self._transition_unlocked(KeyboardSyncState.QUARANTINED)
+        self._emit_event(
+            "controller_quarantined",
+            code=code,
+            message=message,
+            from_state=previous_state,
+            apply_color_ok=self._apply_color_ok_count,
+            apply_brightness_ok=self._apply_brightness_ok_count,
+            health_ok=self._health_ok_count,
+            max_apply_ms=round(self._max_apply_ms, 1),
+            max_health_ms=round(self._max_health_ms, 1),
+        )
 
     def _transition_unlocked(self, new_state: KeyboardSyncState) -> None:
         if new_state is self._state:

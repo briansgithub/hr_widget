@@ -101,6 +101,52 @@ class KeyboardSyncControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(observed_timeouts, [7.5])
 
+    async def test_clevo_broker_eof_captures_exit_code_stderr_and_logs(self) -> None:
+        events: list[tuple[str, dict]] = []
+        backend = ClevoIpcBackend(
+            enable_real_broker=True,
+            event_logger=lambda event, **details: events.append((event, details)),
+        )
+        process = AsyncMock()
+        process.pid = 4321
+        process.returncode = 5
+        process.stdout.readline = AsyncMock(return_value=b"")
+        process.stderr.read = AsyncMock(return_value=b"OEM reclaimed lighting\n")
+        backend._process = process
+
+        with self.assertRaises(Exception) as ctx:
+            await backend._read_message()
+
+        self.assertIn("exit_code=5", str(ctx.exception))
+        self.assertIn("OEM reclaimed lighting", str(ctx.exception))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][0], "broker_eof")
+        self.assertEqual(events[0][1]["returncode"], 5)
+        self.assertEqual(events[0][1]["stderr"], "OEM reclaimed lighting")
+
+    async def test_controller_diagnostics_snapshot_and_quarantine_event(self) -> None:
+        events: list[tuple[str, dict]] = []
+        backend = FakeBackend(apply_error=RuntimeError("broker died"))
+        controller = KeyboardSyncController(
+            backend,
+            event_logger=lambda event, **details: events.append((event, details)),
+        )
+        self.assertTrue(await controller.enable())
+        self.assertTrue(await controller.request_static_color(StaticColor(10, 20, 30)))
+        self.assertEqual(
+            await controller.wait_until_idle(timeout=1.0),
+            KeyboardSyncState.QUARANTINED,
+        )
+
+        snapshot = controller.diagnostics_snapshot()
+        self.assertEqual(snapshot["state"], "quarantined")
+        self.assertEqual(snapshot["fault_code"], "APPLY_FAILED")
+        self.assertEqual(snapshot["health_ok"], 1)
+        self.assertTrue(snapshot["broker_stop_confirmed"])
+        event_names = [name for name, _ in events]
+        self.assertIn("apply_issue", event_names)
+        self.assertIn("controller_quarantined", event_names)
+
     async def test_cancelled_read_only_probe_reaps_its_process(self) -> None:
         started = asyncio.Event()
 

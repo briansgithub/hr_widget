@@ -76,14 +76,17 @@ KEYBOARD_BRIGHTNESS_MAX = 4
 KEYBOARD_BRIGHTNESS_UPDATE_SECONDS = 0.100
 KEYBOARD_BRIGHTNESS_LATENCY_LEAD_SECONDS = 0.025
 KEYBOARD_SYNC_APPLY_TIMEOUT_SECONDS = 2.5
+KEYBOARD_SYNC_HEARTBEAT_LOG_SECONDS = 300.0
 KEYBOARD_SYNC_LOG_PATH = Path(__file__).resolve().parent / "keyboard_sync.log"
-KEYBOARD_SYNC_LOG_MAX_BYTES = 262144
+KEYBOARD_SYNC_LOG_MAX_BYTES = 512 * 1024
 _keyboard_sync_log_lock = threading.Lock()
 
 
 def _log_keyboard_sync_event(event, **details):
+    now_wall = time.time()
     payload = {
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_wall)),
+        "local": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_wall)),
         "pid": os.getpid(),
         "event": event,
     }
@@ -96,8 +99,11 @@ def _log_keyboard_sync_event(event, **details):
                     KEYBOARD_SYNC_LOG_PATH.is_file()
                     and KEYBOARD_SYNC_LOG_PATH.stat().st_size >= KEYBOARD_SYNC_LOG_MAX_BYTES
                 ):
-                    backup = KEYBOARD_SYNC_LOG_PATH.with_name(f"{KEYBOARD_SYNC_LOG_PATH.name}.1")
-                    os.replace(KEYBOARD_SYNC_LOG_PATH, backup)
+                    prev1 = KEYBOARD_SYNC_LOG_PATH.with_name(f"{KEYBOARD_SYNC_LOG_PATH.stem}.prev.log")
+                    prev2 = KEYBOARD_SYNC_LOG_PATH.with_name(f"{KEYBOARD_SYNC_LOG_PATH.stem}.prev2.log")
+                    if prev1.is_file():
+                        os.replace(prev1, prev2)
+                    os.replace(KEYBOARD_SYNC_LOG_PATH, prev1)
             except Exception:
                 pass
             with open(KEYBOARD_SYNC_LOG_PATH, "a", encoding="utf-8") as handle:
@@ -447,6 +453,9 @@ class HeartRateWidget:
         self._last_keyboard_brightness_request_time = float("-inf")
         self._keyboard_sync_completions = queue.SimpleQueue()
         self._keyboard_sync_poll_job = None
+        self._last_kb_heartbeat_log = pulse_now
+        self._last_logged_window_hidden = None
+        self._last_logged_bpm_live = None
         self._screen_off_enabled = False
         self._hibernate_enabled = False
 
@@ -589,12 +598,14 @@ class HeartRateWidget:
             ClevoIpcBackend(
                 enable_real_broker=self._keyboard_sync_opt_in,
                 probe_timeout=KeyboardSyncController.HELLO_TIMEOUT_SECONDS,
+                event_logger=_log_keyboard_sync_event,
             ),
             apply_timeout=KEYBOARD_SYNC_APPLY_TIMEOUT_SECONDS,
             probe_timeout=KeyboardSyncController.HELLO_TIMEOUT_SECONDS,
             start_timeout=KeyboardSyncController.HELLO_TIMEOUT_SECONDS,
             stop_timeout=KeyboardSyncController.STOP_TIMEOUT_SECONDS,
             health_interval=KeyboardSyncController.DEFAULT_HEALTH_INTERVAL_SECONDS,
+            event_logger=_log_keyboard_sync_event,
         )
 
         self.new_threshold_var = tk.BooleanVar(value=True)
@@ -1517,6 +1528,7 @@ class HeartRateWidget:
             except Exception:
                 pass
             self._animate_job = None
+        self._record_window_visibility_transition(True, source="unmap")
 
     def _on_window_map(self, event=None):
         if event is not None and getattr(event, "widget", None) is not self.root:
@@ -1528,7 +1540,58 @@ class HeartRateWidget:
                 pass
         self._cursor_entered_time = None
         self._cursor_left_time = None
+        self._record_window_visibility_transition(False, source="map")
         self.animate()
+
+    def _record_window_visibility_transition(self, hidden, *, source):
+        if (
+            getattr(self, "keyboard_sync", None) is None
+            or not getattr(self, "_keyboard_sync_opt_in", False)
+        ):
+            return
+        hidden = bool(hidden)
+        if getattr(self, "_last_logged_window_hidden", None) is hidden:
+            return
+        self._last_logged_window_hidden = hidden
+        _log_keyboard_sync_event(
+            "window_visibility_changed",
+            hidden=hidden,
+            source=source,
+            kb_state=str(getattr(self.keyboard_sync, "state", None)),
+            kb_desired=bool(getattr(self, "_keyboard_sync_desired", False)),
+            bpm=getattr(self, "current_bpm", 0),
+        )
+
+    def _maybe_log_keyboard_sync_heartbeat(self):
+        kb = getattr(self, "keyboard_sync", None)
+        if kb is None or not getattr(self, "_keyboard_sync_opt_in", False):
+            return
+        now = time.perf_counter()
+        last = getattr(self, "_last_kb_heartbeat_log", None)
+        if last is not None and (now - last) < KEYBOARD_SYNC_HEARTBEAT_LOG_SECONDS:
+            return
+        self._last_kb_heartbeat_log = now
+        snapshot = kb.diagnostics_snapshot() if hasattr(kb, "diagnostics_snapshot") else {}
+        try:
+            hidden = bool(self.is_window_minimized_or_hidden())
+        except Exception:
+            hidden = None
+        last_color = getattr(self, "_last_requested_keyboard_color", None)
+        _log_keyboard_sync_event(
+            "heartbeat",
+            kb_state=str(getattr(kb, "state", None)),
+            kb_enabled=bool(getattr(kb, "enabled", False)),
+            kb_desired=bool(getattr(self, "_keyboard_sync_desired", False)),
+            bpm=getattr(self, "current_bpm", 0),
+            status=getattr(self, "status_text", ""),
+            role=sync_link_ref.role if sync_link_ref else None,
+            window_hidden=hidden,
+            last_color=None if last_color is None else last_color.as_dict(),
+            last_brightness=getattr(self, "_last_requested_keyboard_brightness", None),
+            color_inflight=getattr(self, "_keyboard_color_request_future", None) is not None,
+            brightness_inflight=getattr(self, "_keyboard_brightness_request_future", None) is not None,
+            controller=snapshot,
+        )
 
     def _style_toggle(self, button, is_on, label):
         """Update a toggle button's appearance based on its on/off state."""
@@ -1788,6 +1851,15 @@ class HeartRateWidget:
         self.current_bpm = 0
         self.last_received_bpm = 0
         self.status_text = "-- BPM"
+        if getattr(self, "keyboard_sync", None) is not None:
+            self._last_logged_bpm_live = False
+            _log_keyboard_sync_event(
+                "bpm_stream_state",
+                live=False,
+                reason="stale_timeout",
+                age_s=None if last_m is None else round(now_m - last_m, 1),
+                role=sync_link_ref.role if sync_link_ref else None,
+            )
         now = time.perf_counter() if monotonic_now is None else monotonic_now
         self.pulse_phase = self._pulse_clock.update(0, now)
         self._halt_heartbeat_audio()
@@ -2169,6 +2241,14 @@ class HeartRateWidget:
             "B",
         )
         # #endregion
+        if getattr(self, "keyboard_sync", None) is not None:
+            _log_keyboard_sync_event(
+                "sync_role_changed",
+                role=role,
+                peer=peer_name,
+                bpm=getattr(self, "current_bpm", 0),
+                kb_state=str(getattr(self.keyboard_sync, "state", None)),
+            )
         # A stale last_sent_bpm cache could make update_nickname() wrongly
         # believe Discord already shows the right value after regaining HOST
         # (if the current bpm happens to match whatever we last wrote before
@@ -2264,6 +2344,7 @@ class HeartRateWidget:
     def _refresh_keyboard_sync_availability(self):
         if getattr(self, "keyboard_sync", None) is not None:
             self._reconcile_keyboard_sync_state()
+            self._maybe_log_keyboard_sync_heartbeat()
         if not self._keyboard_sync_opt_in:
             self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
             return
@@ -2458,6 +2539,7 @@ class HeartRateWidget:
 
         if not requested_on:
             self._keyboard_sync_desired = False
+            _log_keyboard_sync_event("disable_started", source="toggle", generation=generation)
             self._style_toggle(
                 self.keyboard_sync_checkbox,
                 True,
@@ -2498,6 +2580,7 @@ class HeartRateWidget:
     def _begin_keyboard_sync_enable(self, generation):
         """Start after either explicit confirmation or the saved default-on choice."""
         self._keyboard_sync_desired = True
+        _log_keyboard_sync_event("enable_started", generation=generation)
         self._style_toggle(
             self.keyboard_sync_checkbox,
             True,
@@ -2525,11 +2608,22 @@ class HeartRateWidget:
     def _complete_keyboard_color_request(self, completed, requested_color, generation):
         if self._keyboard_color_request_future is completed:
             self._keyboard_color_request_future = None
+        error = None
         try:
             accepted = bool(completed.result())
         except Exception as exc:
             accepted = False
-            print(f"[keyboard sync] Static-color request failed: {type(exc).__name__}: {exc}")
+            error = f"{type(exc).__name__}: {exc}"
+            print(f"[keyboard sync] Static-color request failed: {error}")
+        if (error is not None or not accepted) and self._keyboard_sync_desired:
+            _log_keyboard_sync_event(
+                "color_request_failed",
+                accepted=accepted,
+                error=error,
+                rgb=requested_color.as_dict(),
+                state=str(getattr(self.keyboard_sync, "state", None)),
+                bpm=getattr(self, "current_bpm", 0),
+            )
         if (
             accepted
             and generation == self._keyboard_sync_generation
@@ -2616,6 +2710,15 @@ class HeartRateWidget:
             "D",
         )
         # #endregion
+        if (error is not None or not accepted) and self._keyboard_sync_desired:
+            _log_keyboard_sync_event(
+                "brightness_request_failed",
+                accepted=accepted,
+                error=error,
+                level=requested_level,
+                state=str(getattr(self.keyboard_sync, "state", None)),
+                bpm=getattr(self, "current_bpm", 0),
+            )
         if (
             accepted
             and generation == self._keyboard_sync_generation
@@ -2745,12 +2848,20 @@ class HeartRateWidget:
             self._keyboard_sync_desired = False
             self._keyboard_sync_generation += 1
             fault = getattr(self.keyboard_sync, "fault", None)
+            snapshot = (
+                self.keyboard_sync.diagnostics_snapshot()
+                if hasattr(self.keyboard_sync, "diagnostics_snapshot")
+                else None
+            )
             _log_keyboard_sync_event(
                 "runtime_stopped",
                 state=str(self.keyboard_sync.state),
                 code=getattr(fault, "code", None),
                 message=getattr(fault, "message", None),
                 broker_stop_confirmed=getattr(self.keyboard_sync, "broker_stop_confirmed", None),
+                bpm=getattr(self, "current_bpm", 0),
+                status=getattr(self, "status_text", ""),
+                controller=snapshot,
             )
             self._render_keyboard_sync_off(
                 "Keyboard sync blocked",
@@ -2760,6 +2871,12 @@ class HeartRateWidget:
 
     def _prepare_keyboard_sync_for_suspend(self):
         """Make resume default to OEM-only control before hibernation begins."""
+        if getattr(self, "keyboard_sync", None) is not None:
+            _log_keyboard_sync_event(
+                "suspend_prepare",
+                kb_state=str(getattr(self.keyboard_sync, "state", None)),
+                shutdown=bool(globals().get("_shutdown_initiated", False)),
+            )
         self._keyboard_sync_desired = False
         self._keyboard_sync_generation += 1
         self._style_toggle(
@@ -2770,6 +2887,12 @@ class HeartRateWidget:
         self.keyboard_sync_checkbox.config(state=tk.DISABLED, cursor="arrow")
 
     def _finish_keyboard_sync_suspend(self, stopped):
+        if getattr(self, "keyboard_sync", None) is not None:
+            _log_keyboard_sync_event(
+                "suspend_finished",
+                stopped=bool(stopped),
+                kb_state=str(getattr(self.keyboard_sync, "state", None)),
+            )
         if stopped and self.keyboard_sync.state == KeyboardSyncState.OEM_ONLY:
             self._render_keyboard_sync_off()
             if self._keyboard_sync_opt_in:
@@ -3107,8 +3230,10 @@ class HeartRateWidget:
         # --- OPTIMIZATION: HALT WHEN HIDDEN OR MINIMIZED ---
         # If the window is minimized or withdrawn, stop the loop entirely to save idle resources.
         if self.is_window_minimized_or_hidden():
+            self._record_window_visibility_transition(True, source="animate")
             self._animate_job = None
             return
+        self._record_window_visibility_transition(False, source="animate")
 
         # Ensure we don't have multiple loops running
         if self._animate_job:
@@ -3323,6 +3448,14 @@ class HeartRateWidget:
             self.last_received_bpm = bpm
             self.current_bpm = bpm
             self.pulse_phase = pulse_clock.update(bpm, monotonic_now, phase)
+            if getattr(self, "keyboard_sync", None) is not None and getattr(self, "_last_logged_bpm_live", None) is not True:
+                self._last_logged_bpm_live = True
+                _log_keyboard_sync_event(
+                    "bpm_stream_state",
+                    live=True,
+                    bpm=bpm,
+                    role=sync_link_ref.role if sync_link_ref else None,
+                )
 
             heartbeat_var = getattr(self, "heartbeat_sound_var", None)
             if heartbeat_var is not None and heartbeat_var.get():
@@ -3337,6 +3470,14 @@ class HeartRateWidget:
             self.current_bpm = 0
             self.last_received_bpm = 0
             self.pulse_phase = pulse_clock.update(0, monotonic_now)
+            if getattr(self, "keyboard_sync", None) is not None and getattr(self, "_last_logged_bpm_live", None) is not False:
+                self._last_logged_bpm_live = False
+                _log_keyboard_sync_event(
+                    "bpm_stream_state",
+                    live=False,
+                    status=status,
+                    role=sync_link_ref.role if sync_link_ref else None,
+                )
             if hasattr(self, "_heartbeat_gate"):
                 self._halt_heartbeat_audio()
 
@@ -4107,6 +4248,19 @@ def shutdown_bot():
     broker_stopped = (
         keyboard_sync is None or keyboard_sync.broker_stop_confirmed
     )
+    if keyboard_sync is not None:
+        snapshot = (
+            keyboard_sync.diagnostics_snapshot()
+            if hasattr(keyboard_sync, "diagnostics_snapshot")
+            else None
+        )
+        _log_keyboard_sync_event(
+            "shutdown_done",
+            background_quiescent=background_quiescent,
+            broker_stop_confirmed=broker_stopped,
+            shutdown_result=_keyboard_sync_shutdown_result,
+            controller=snapshot,
+        )
     if not background_quiescent or not broker_stopped:
         reason = (
             "the background worker is still active"
@@ -4213,6 +4367,17 @@ if __name__ == "__main__":
         root,
         enable_experimental_clevo_ipc=experimental_clevo_ipc,
         keyboard_sync_default_on=keyboard_sync_default_on,
+    )
+    _log_keyboard_sync_event(
+        "widget_started",
+        argv=sys.argv[1:],
+        opt_in=experimental_clevo_ipc,
+        default_on=keyboard_sync_default_on,
+        apply_timeout=KEYBOARD_SYNC_APPLY_TIMEOUT_SECONDS,
+        probe_timeout=KeyboardSyncController.HELLO_TIMEOUT_SECONDS,
+        start_timeout=KeyboardSyncController.HELLO_TIMEOUT_SECONDS,
+        stop_timeout=KeyboardSyncController.STOP_TIMEOUT_SECONDS,
+        health_interval=KeyboardSyncController.DEFAULT_HEALTH_INTERVAL_SECONDS,
     )
     root.protocol("WM_DELETE_WINDOW", shutdown_bot)
 
