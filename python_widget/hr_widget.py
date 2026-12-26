@@ -2342,12 +2342,39 @@ class HeartRateWidget:
                 )
 
         self._refresh_keyboard_sync_availability()
-
         if not globals().get("_shutdown_initiated", False):
+            self._drive_hidden_keyboard_sync()
             self._keyboard_sync_poll_job = self.root.after(
                 50,
                 self._drain_keyboard_sync_completions,
             )
+
+    def _drive_hidden_keyboard_sync(self, monotonic_now=None):
+        """Keep keyboard color and pulse-brightness live while the window is
+        minimized, withdrawn, or on another Windows virtual desktop (when
+        ``animate()`` pauses canvas redraws)."""
+        if (
+            getattr(self, "_animate_job", None) is not None
+            or not getattr(self, "_keyboard_sync_desired", False)
+            or not getattr(getattr(self, "keyboard_sync", None), "enabled", False)
+        ):
+            return
+        if monotonic_now is None:
+            monotonic_now = time.perf_counter()
+        if hasattr(self, "_expire_stale_bpm"):
+            self._expire_stale_bpm(monotonic_now)
+        pulse_clock = getattr(self, "_pulse_clock", None)
+        if pulse_clock is not None:
+            self.pulse_phase = pulse_clock.phase_at(monotonic_now)
+        bpm = getattr(self, "current_bpm", 0)
+        color_text = (
+            self.get_color(bpm)
+            if bpm > 0 and hasattr(self, "get_color")
+            else "white"
+        )
+        self._reconcile_keyboard_sync_state()
+        self._request_current_keyboard_color(color_text)
+        self._request_current_keyboard_brightness(monotonic_now)
 
     def _refresh_keyboard_sync_availability(self):
         if getattr(self, "keyboard_sync", None) is not None:
@@ -2641,7 +2668,7 @@ class HeartRateWidget:
             # exclusively after the vendor synchronously accepts the exact request.
             self._last_requested_keyboard_color = requested_color
 
-    def _request_current_keyboard_color(self):
+    def _request_current_keyboard_color(self, color_text=None):
         if (
             self.current_bpm <= 0
             or not self._keyboard_sync_desired
@@ -2652,7 +2679,8 @@ class HeartRateWidget:
         if self._keyboard_color_request_future is not None:
             return
 
-        color_text = self._cached_color
+        if color_text is None:
+            color_text = self._cached_color
         if not color_text.startswith("#") or len(color_text) != 7:
             return
         requested_color = StaticColor(

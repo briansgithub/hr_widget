@@ -668,6 +668,52 @@ class KeyboardSyncUiTests(unittest.TestCase):
             KEYBOARD_BRIGHTNESS_MAX,
         )
 
+    def test_hidden_window_still_drives_keyboard_color_and_brightness(self):
+        from pulse_clock import PulseClock
+
+        widget = HeartRateWidget.__new__(HeartRateWidget)
+        widget.root = _DragRoot()
+        widget._keyboard_sync_completions = queue.SimpleQueue()
+        widget._keyboard_sync_poll_job = None
+        widget._animate_job = None
+        widget.current_bpm = 90
+        widget.last_received_bpm = 90
+        widget.last_bpm_received_monotonic = 10.0
+        widget.status_text = ""
+        widget._cached_color = "#0000ff"
+        widget._cached_color_bpm = 60
+        widget._pulse_clock = PulseClock(bpm=90, phase=0.0, now=10.0)
+        widget.pulse_phase = 0.0
+        widget._keyboard_sync_desired = True
+        widget._keyboard_sync_generation = 2
+        widget._keyboard_sync_future = None
+        widget._keyboard_color_request_future = None
+        widget._keyboard_brightness_request_future = None
+        widget._last_requested_keyboard_color = None
+        widget._last_requested_keyboard_brightness = None
+        widget._last_keyboard_brightness_request_time = float("-inf")
+        widget.new_threshold_var = _Variable(True)
+        widget.keyboard_sync = SimpleNamespace(
+            enabled=True,
+            state=hr_widget_module.KeyboardSyncState.ACTIVE_IDLE,
+        )
+        widget._refresh_keyboard_sync_availability = lambda: None
+        submitted = []
+
+        def submit(factory, on_done=None):
+            submitted.append(factory)
+            return SimpleNamespace(result=lambda: True)
+
+        widget._submit_keyboard_sync = submit
+        with patch.object(hr_widget_module.time, "perf_counter", return_value=10.2):
+            widget._drain_keyboard_sync_completions()
+
+        self.assertEqual(len(submitted), 2)
+        self.assertGreater(widget.pulse_phase, 0.0)
+        # Canvas color cache remains untouched so animate() repaints on restore.
+        self.assertEqual(widget._cached_color_bpm, 60)
+        self.assertEqual(widget.root.scheduled[0][0], 50)
+
     def test_keyboard_brightness_respects_user_minimum_and_maximum(self):
         self.assertEqual(
             HeartRateWidget._keyboard_brightness_for_phase(
